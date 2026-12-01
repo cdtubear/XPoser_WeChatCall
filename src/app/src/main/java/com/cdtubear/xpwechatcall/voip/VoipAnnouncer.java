@@ -22,13 +22,14 @@ import com.cdtubear.xpwechatcall.R;
 import com.zgcwkj.comm.LogHelp;
 import com.zgcwkj.comm.TriggerContract;
 
+import java.util.HashMap;
 import java.util.Locale;
 
 /**
- * 微信来电播报
+ * 微信通话播报
  *
- * 用系统 TTS 播报来电人名字，同时发一条高优先级通知（带「接听」按钮）。
- * 运行在模块进程，由微信进程通过 Provider 触发。
+ * 来电时循环播报联系人并发通知；发起通话时先完整播报一次，
+ * 播完后再让发起链路真正拨出。运行在模块进程。
  */
 public final class VoipAnnouncer {
 
@@ -46,6 +47,17 @@ public final class VoipAnnouncer {
     private static String sPendingText;
     /** 完整播报后再重复一遍的短句 */
     private static String sPendingRepeat;
+    /** 当前待播的是否为发起通话的一次性播报 */
+    private static boolean sPendingOutgoing;
+    /** 发起播报的延迟任务，便于 D 取消时在播放前撤掉 */
+    private static Runnable sOutgoingTask;
+    /** 发起前播报：播完（或超时）后继续真正拨号 */
+    private static Runnable sOutgoingGateAfter;
+    private static Runnable sOutgoingGateTimeout;
+    private static int sOutgoingGateToken;
+    /** 个别 TTS 不支持 playSilence 时，用 onDone 后延迟补播第二遍 */
+    private static boolean sGapFallback;
+    private static String sGapRepeat;
     /** 初始化失败时是否需要提示用户（仅试听场景） */
     private static boolean sNotifyFailure;
     private static Context sApp;
@@ -99,8 +111,123 @@ public final class VoipAnnouncer {
         // 总开关开启：把系统声音恢复到最大并解除静音，再开始播报
         applySoundMode(app, true);
         var text = buildText(name, video);
-        var repeat = buildRepeat(video);
+        var repeat = buildRepeat(name, video);
         MAIN.post(() -> startLoop(app, text, repeat));
+    }
+
+    /**
+     * 旧版“点击通话成功后播报”入口。1.3.18 起发起链路改用
+     * {@link #announceOutgoingThen}，本方法仅为旧的 Provider 调用保留。
+     */
+    public static void announceOutgoing(Context context, String name, boolean video) {
+        if (context == null || !TriggerContract.voipAnnounce(context)
+            || !TriggerContract.voipSound(context)) {
+            return;
+        }
+        var app = context.getApplicationContext();
+        var text = buildOutgoingText(name, video);
+        LogHelp.i(TAG, "legacy outgoing announce: " + text);
+        // 旧路径保留 350ms，等微信刚拉起的通话页把音频路由切到扬声器。
+        if (sOutgoingTask != null) {
+            MAIN.removeCallbacks(sOutgoingTask);
+        }
+        sOutgoingTask = () -> {
+            sOutgoingTask = null;
+            speak(app, text, null, false, true);
+        };
+        MAIN.postDelayed(sOutgoingTask, 350L);
+    }
+
+    /**
+     * 发起前播报开关是否生效：总开关、声音、以及“发起前完整播报”都开启。
+     */
+    public static boolean outgoingGateEnabled(Context context) {
+        return context != null
+            && TriggerContract.outgoingAnnounceBeforeCall(context)
+            && TriggerContract.voipAnnounce(context)
+            && TriggerContract.voipSound(context);
+    }
+
+    /**
+     * 先完整播报“正在给××打视频/语音电话”，播完后再执行真正发起通话。
+     * 开关关闭或 TTS 不可用时立即执行，不产生任何等待。
+     */
+    public static void announceOutgoingThen(Context context, String name, boolean video,
+                                            Runnable after) {
+        if (after == null) {
+            return;
+        }
+        if (!outgoingGateEnabled(context) || sUnavailable) {
+            LogHelp.i(TAG, "outgoing pre-announce skipped, launch immediately");
+            after.run();
+            return;
+        }
+        var app = context.getApplicationContext();
+        var text = buildOutgoingText(name, video);
+        var token = ++sOutgoingGateToken;
+        sOutgoingGateAfter = after;
+        LogHelp.i(TAG, "outgoing pre-announce: " + text);
+        // 拉起微信之前通话音频还没建立，直接播即可，不需要等扬声器路由。
+        speak(app, text, null, false, true);
+        if (sOutgoingGateTimeout != null) {
+            MAIN.removeCallbacks(sOutgoingGateTimeout);
+        }
+        sOutgoingGateTimeout = () -> {
+            LogHelp.w(TAG, "outgoing pre-announce timeout, launch anyway");
+            finishOutgoingGate(token);
+        };
+        MAIN.postDelayed(sOutgoingGateTimeout, 8_000L);
+    }
+
+    /**
+     * 同步版本：给遥控入口使用，后台线程等播报结束后再返回。
+     * 在主线程调用时不能阻塞，否则 onDone 永远回不来。
+     */
+    public static void announceOutgoingAndWait(Context context, String name, boolean video) {
+        if (!outgoingGateEnabled(context)) {
+            return;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            announceOutgoingThen(context, name, video, () -> {
+            });
+            return;
+        }
+        var latch = new java.util.concurrent.CountDownLatch(1);
+        announceOutgoingThen(context, name, video, latch::countDown);
+        try {
+            if (!latch.await(9, java.util.concurrent.TimeUnit.SECONDS)) {
+                LogHelp.w(TAG, "outgoing pre-announce wait timeout");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void finishOutgoingGate(int token) {
+        if (token != sOutgoingGateToken || sOutgoingGateAfter == null) {
+            return;
+        }
+        var after = sOutgoingGateAfter;
+        sOutgoingGateAfter = null;
+        if (sOutgoingGateTimeout != null) {
+            MAIN.removeCallbacks(sOutgoingGateTimeout);
+            sOutgoingGateTimeout = null;
+        }
+        MAIN.post(after);
+    }
+
+
+    /**
+     * 常驻服务/快捷方式启动时预热 TTS。1.3.18 起发起链路先播报再拨出，
+     * 预热能让第一通不必等引擎初始化。
+     */
+    public static void prewarm(Context context) {
+        if (context == null || sReady || sInitializing || sUnavailable) {
+            return;
+        }
+        sApp = context.getApplicationContext();
+        LogHelp.i(TAG, "tts prewarm");
+        startNextEngine(sApp);
     }
 
     /**
@@ -110,6 +237,10 @@ public final class VoipAnnouncer {
         stopLoop();
         if (!TriggerContract.voipSound(app)) {
             LogHelp.i(TAG, "sound disabled, skip loop");
+            return;
+        }
+        if (!VoipStore.isRinging(app)) {
+            LogHelp.i(TAG, "call is no longer ringing, skip loop");
             return;
         }
         sLoopText = text;
@@ -154,6 +285,21 @@ public final class VoipAnnouncer {
         if (!sLooping) {
             return;
         }
+        // 对方取消/接听后即使终态上报漏了，也不能再开下一轮。
+        if (!VoipStore.isRinging(app)) {
+            LogHelp.i(TAG, "call ended, stop announcing loop");
+            stopLoop();
+            try {
+                if (sTts != null) {
+                    sTts.stop();
+                }
+            } catch (Throwable ignored) {
+                // 忽略
+            }
+            restoreMaxRing();
+            return;
+        }
+        LogHelp.i(TAG, "tts round start text=" + sLoopText);
         duckRing();
         beep();
         MAIN.postDelayed(() -> {
@@ -202,6 +348,19 @@ public final class VoipAnnouncer {
 
     private static void stopLoop() {
         sLooping = false;
+        sGapFallback = false;
+        sGapRepeat = null;
+        sPendingOutgoing = false;
+        if (sOutgoingTask != null) {
+            MAIN.removeCallbacks(sOutgoingTask);
+            sOutgoingTask = null;
+        }
+        // 关键：TTS 初始化期间排队的播报也要一起丢掉，否则取消通话后
+        // 引擎刚就绪仍会把旧文本补播出来。
+        sPendingText = null;
+        sPendingRepeat = null;
+        sLoopText = null;
+        sLoopRepeat = null;
         if (sLoopTask != null) {
             MAIN.removeCallbacks(sLoopTask);
             sLoopTask = null;
@@ -229,7 +388,7 @@ public final class VoipAnnouncer {
                 sCandidatesBuilt = false;
                 CANDIDATES.clear();
             }
-            speak(app, "这是一条微信来电播报测试", null, true);
+            speak(app, "这是一条来电播报测试", null, true);
         });
     }
 
@@ -266,6 +425,7 @@ public final class VoipAnnouncer {
         }
         MAIN.post(() -> {
             stopLoop();
+            LogHelp.i(TAG, "voip stop: loop cleared and tts flush requested");
             if (sTts != null) {
                 try {
                     sTts.stop();
@@ -416,17 +576,25 @@ public final class VoipAnnouncer {
 
     private static String buildText(String name, boolean video) {
         var who = name == null ? "" : name.trim();
-        var kind = video ? "微信视频电话" : "微信语音电话";
+        var kind = video ? "视频电话" : "语音电话";
         if (who.isEmpty()) {
-            return "请注意，有" + kind + "。按接听键接听，按挂断键挂断。";
+            return "有人给您打" + kind + "。";
         }
-        return "请注意，" + who + "打来" + kind
-            + "。按接听键接听，按挂断键挂断。";
+        return who + "，来" + kind + "了。";
     }
 
-    private static String buildRepeat(boolean video) {
-        return "再说一遍，微信" + (video ? "视频" : "语音")
-            + "来电。按接听键接听，按挂断键挂断。";
+    private static String buildRepeat(String name, boolean video) {
+        // 第二遍与第一遍完全一致，中间只留 1 秒静音。
+        return buildText(name, video);
+    }
+
+    private static String buildOutgoingText(String name, boolean video) {
+        var who = name == null ? "" : name.trim();
+        var kind = video ? "视频电话" : "语音电话";
+        if (who.isEmpty()) {
+            return "正在给对方打" + kind + "。";
+        }
+        return "正在给" + who + "打" + kind + "。";
     }
 
     /**
@@ -510,12 +678,18 @@ public final class VoipAnnouncer {
      */
     private static void speak(Context app, String text, String repeat,
                               boolean notifyFailure) {
+        speak(app, text, repeat, notifyFailure, false);
+    }
+
+    private static void speak(Context app, String text, String repeat,
+                              boolean notifyFailure, boolean outgoing) {
         if (app == null || !TriggerContract.voipSound(app)) {
             LogHelp.i(TAG, "speak skipped, sound disabled");
             return;
         }
         sPendingText = text;
         sPendingRepeat = repeat;
+        sPendingOutgoing = outgoing;
         if (notifyFailure) {
             sNotifyFailure = true;
         }
@@ -552,18 +726,40 @@ public final class VoipAnnouncer {
         sPendingText = null;
         var repeat = sPendingRepeat;
         sPendingRepeat = null;
+        var outgoing = sPendingOutgoing;
+        sPendingOutgoing = false;
+        LogHelp.i(TAG, "tts play id=" + (outgoing ? "out" : "in1")
+            + " text=" + pending);
         try {
             var params = new Bundle();
             params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
             params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM,
                 AudioManager.STREAM_ALARM);
-            sTts.speak(pending, TextToSpeech.QUEUE_FLUSH, params, "xp-voip-1");
-            if (repeat != null) {
-                var params2 = new Bundle();
-                params2.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
-                params2.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM,
-                    AudioManager.STREAM_ALARM);
-                sTts.speak(repeat, TextToSpeech.QUEUE_ADD, params2, "xp-voip-2");
+            // 小米语音的在线合成在通话建立时容易报错 -7，只剩最后一两个字；
+            // 明确要求优先本地/嵌入式合成，避免网络引擎中途被掐断。
+            params.putString(TextToSpeech.Engine.KEY_FEATURE_EMBEDDED_SYNTHESIS, "true");
+            params.putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "false");
+            sTts.speak(pending, TextToSpeech.QUEUE_FLUSH, params,
+                outgoing ? "xp-voip-out" : "xp-voip-1");
+            if (!outgoing && repeat != null) {
+                var silenceParams = new HashMap<String, String>();
+                silenceParams.put(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "xp-voip-gap");
+                var silence = sTts.playSilence(1_000L, TextToSpeech.QUEUE_ADD,
+                    silenceParams);
+                if (silence == TextToSpeech.SUCCESS) {
+                    var params2 = new Bundle();
+                    params2.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+                    params2.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM,
+                        AudioManager.STREAM_ALARM);
+                    params2.putString(TextToSpeech.Engine.KEY_FEATURE_EMBEDDED_SYNTHESIS, "true");
+                    params2.putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "false");
+                    sTts.speak(repeat, TextToSpeech.QUEUE_ADD, params2, "xp-voip-2");
+                } else {
+                    // 个别引擎不支持静音队列，等第一句 onDone 后再延迟 1 秒补播。
+                    sGapFallback = true;
+                    sGapRepeat = repeat;
+                    LogHelp.w(TAG, "tts playSilence unsupported, fallback to onDone delay");
+                }
             }
         } catch (Throwable e) {
             LogHelp.w(TAG, "tts speak failed: " + e.getMessage());
@@ -612,7 +808,7 @@ public final class VoipAnnouncer {
             startNextEngine(app);
             return;
         }
-        sTts.setSpeechRate(0.86f);
+        sTts.setSpeechRate(0.82f);
         sTts.setPitch(1.0f);
         try {
             sTts.setAudioAttributes(new AudioAttributes.Builder()
@@ -622,13 +818,49 @@ public final class VoipAnnouncer {
             sTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                 @Override
                 public void onStart(String utteranceId) {
+                    LogHelp.i(TAG, "tts onStart id=" + utteranceId);
+                }
+
+                @Override
+                public void onStop(String utteranceId, boolean interrupted) {
+                    LogHelp.i(TAG, "tts onStop id=" + utteranceId
+                        + " interrupted=" + interrupted);
                 }
 
                 @Override
                 public void onDone(String utteranceId) {
+                    LogHelp.i(TAG, "tts onDone id=" + utteranceId);
                     MAIN.post(() -> {
-                        if (sLooping && "xp-voip-1".equals(utteranceId)) {
-                            // 第一句结束，第二句还在播，不能恢复铃声
+                        if ("xp-voip-out".equals(utteranceId)
+                            || "xp-voip-gap".equals(utteranceId)) {
+                            // 发起播报只响一次；中间静音结束也不恢复铃声。
+                            if ("xp-voip-out".equals(utteranceId)) {
+                                finishOutgoingGate(sOutgoingGateToken);
+                            }
+                            return;
+                        }
+                        if ("xp-voip-1".equals(utteranceId)) {
+                            // 第一句结束，第二句还没开始；保持铃声压低。
+                            if (sGapFallback) {
+                                sGapFallback = false;
+                                var text = sGapRepeat;
+                                sGapRepeat = null;
+                                if (sLooping && text != null && sTts != null) {
+                                    MAIN.postDelayed(() -> {
+                                        if (!sLooping || sTts == null) {
+                                            return;
+                                        }
+                                        var params = new Bundle();
+                                        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+                                        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM,
+                                            AudioManager.STREAM_ALARM);
+                                        params.putString(TextToSpeech.Engine.KEY_FEATURE_EMBEDDED_SYNTHESIS, "true");
+                                        params.putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "false");
+                                        sTts.speak(text, TextToSpeech.QUEUE_ADD,
+                                            params, "xp-voip-2");
+                                    }, 1_000L);
+                                }
+                            }
                             return;
                         }
                         if (sRoundTimeout != null) {
@@ -645,6 +877,14 @@ public final class VoipAnnouncer {
 
                 @Override
                 public void onError(String utteranceId) {
+                    if ("xp-voip-out".equals(utteranceId)
+                        || "xp-voip-gap".equals(utteranceId)) {
+                        if ("xp-voip-out".equals(utteranceId)) {
+                            LogHelp.w(TAG, "outgoing pre-announce error, launch anyway");
+                            finishOutgoingGate(sOutgoingGateToken);
+                        }
+                        return;
+                    }
                     MAIN.post(() -> {
                         if (sRoundTimeout != null) {
                             MAIN.removeCallbacks(sRoundTimeout);
@@ -729,6 +969,7 @@ public final class VoipAnnouncer {
         sUnavailable = true;
         sReady = false;
         sPendingText = null;
+        finishOutgoingGate(sOutgoingGateToken);
         closeTts();
         LogHelp.w(TAG, "tts unavailable, " + reason);
         reportFailure(sApp);

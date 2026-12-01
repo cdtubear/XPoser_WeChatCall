@@ -195,6 +195,44 @@ public final class FriendIndex {
     }
 
     /**
+     * 按 wxid 取播报用的显示名：备注优先，其次昵称，最后微信号。
+     */
+    public static String displayName(Context context, String wxid) {
+        if (context == null || wxid == null || wxid.trim().isEmpty()) {
+            return "";
+        }
+        var raw = FriendSync.read(context);
+        if (raw == null) {
+            return "";
+        }
+        try {
+            var array = new JSONObject(raw).optJSONArray(FriendSync.KEY_FRIENDS);
+            if (array == null) {
+                return "";
+            }
+            for (var i = 0; i < array.length(); i++) {
+                var item = array.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                if (!wxid.equals(item.optString(FriendSync.KEY_USERNAME, "").trim())) {
+                    continue;
+                }
+                var remark = item.optString(FriendSync.KEY_REMARK, "").trim();
+                var nickname = item.optString(FriendSync.KEY_NICKNAME, "").trim();
+                var display = item.optString(FriendSync.KEY_NAME, "").trim();
+                if (!display.isEmpty()) {
+                    return display;
+                }
+                return !remark.isEmpty() ? remark : (!nickname.isEmpty() ? nickname : wxid);
+            }
+        } catch (Exception e) {
+            LogHelp.e("XpWeChatCall", "display name failed: " + e.getMessage(), e);
+        }
+        return "";
+    }
+
+    /**
      * 好友数量，供健康检查使用
      */
     public static int count(Context context) {

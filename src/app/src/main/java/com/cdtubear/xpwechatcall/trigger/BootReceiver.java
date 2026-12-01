@@ -8,9 +8,9 @@ import com.zgcwkj.comm.LogHelp;
 import com.zgcwkj.comm.TriggerContract;
 
 /**
- * 开机、升级或 root 看门狗唤醒后恢复外部触发服务
+ * 开机、升级或 root 看门狗唤醒后恢复遥控服务
  *
- * 只在用户已经开启外部触发时启动，避免无谓的常驻通知。
+ * 只在用户已经开启遥控总开关时启动，避免无谓的常驻通知。
  * 看门狗通过显式广播调用这里，而不是直接 start-foreground-service：
  * TriggerService 保持 exported=false，外部 App 无法直接启动或停止它。
  */
@@ -38,7 +38,7 @@ public class BootReceiver extends BroadcastReceiver {
                 LogHelp.w("XpWeChatCall", "clear update cache failed: " + e.getMessage());
             }
         }
-        if (!TriggerContract.isEnabled(context) && !TriggerContract.isBtEnabled(context)) {
+        if (!TriggerContract.isEnabled(context)) {
             return;
         }
         try {

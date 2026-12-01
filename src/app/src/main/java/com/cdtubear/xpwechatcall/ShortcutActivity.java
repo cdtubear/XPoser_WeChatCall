@@ -5,6 +5,8 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.widget.Toast;
 
+import com.cdtubear.xpwechatcall.remote.RemoteState;
+import com.cdtubear.xpwechatcall.voip.VoipAnnouncer;
 import com.zgcwkj.comm.ConfigHelp;
 import com.zgcwkj.comm.LogHelp;
 import com.zgcwkj.comm.ShortcutHelp;
@@ -31,16 +33,41 @@ public class ShortcutActivity extends Activity {
             finish();
             return;
         }
+        if (!OutgoingGuard.begin(wxid)) {
+            finish();
+            return;
+        }
+        // 先预热 TTS，随后的发起前完整播报不需要再等引擎初始化。
+        VoipAnnouncer.prewarm(this);
+
         var nickname = intent.getStringExtra(ShortcutHelp.EXTRA_NICKNAME);
         var callType = intent.getStringExtra(ShortcutHelp.EXTRA_CALL_TYPE);
-        launchWeChat(wxid, nickname, callType);
-        finish();
+        if (VoipAnnouncer.outgoingGateEnabled(this)) {
+            var displayName = nickname == null || nickname.trim().isEmpty() ? wxid : nickname;
+            var isVideo = !ShortcutHelp.CALL_VOICE.equals(callType);
+            // 先完整播报，播完才拉起微信；开关关闭时该方法会立即执行 after。
+            VoipAnnouncer.announceOutgoingThen(this, displayName, isVideo, () -> {
+                if (launchWeChat(wxid, nickname, callType)) {
+                    OutgoingGuard.committed(wxid);
+                } else {
+                    OutgoingGuard.release(wxid);
+                }
+                finish();
+            });
+        } else {
+            if (launchWeChat(wxid, nickname, callType)) {
+                OutgoingGuard.committed(wxid);
+            } else {
+                OutgoingGuard.release(wxid);
+            }
+            finish();
+        }
     }
 
     /**
      * 拉起微信并把通话参数透传给微信进程中的 Hook
      */
-    private void launchWeChat(String wxid, String nickname, String callType) {
+    private boolean launchWeChat(String wxid, String nickname, String callType) {
         var target = new Intent();
         target.setClassName("com.tencent.mm", "com.tencent.mm.ui.LauncherUI");
         target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
@@ -53,14 +80,22 @@ public class ShortcutActivity extends Activity {
         var isVideo = !ShortcutHelp.CALL_VOICE.equals(callType);
         try {
             startActivity(target);
+            // 快捷方式路径之前没有写 RemoteState，D 键在“已拨出未接通”时
+            // 会误判为没有去电，导致有概率挂不断；这里补写去电影子。
+            RemoteState.beginOutgoing(this,
+                nickname == null || nickname.trim().isEmpty() ? wxid : nickname,
+                isVideo ? com.zgcwkj.comm.TriggerContract.CALL_VIDEO
+                    : com.zgcwkj.comm.TriggerContract.CALL_VOICE);
             LogHelp.i(TAG, "launch wechat wxid=" + wxid + " video=" + isVideo);
             Toast.makeText(this,
                 getString(R.string.toast_shortcut_started,
                     getString(isVideo ? R.string.shortcut_type_video : R.string.shortcut_type_voice)),
                 Toast.LENGTH_SHORT).show();
+            return true;
         } catch (Exception e) {
             LogHelp.e(TAG, "launch wechat failed: " + e.getMessage(), e);
             Toast.makeText(this, R.string.toast_shortcut_failed, Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 }

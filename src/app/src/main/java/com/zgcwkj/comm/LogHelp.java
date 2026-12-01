@@ -24,7 +24,7 @@ public class LogHelp {
     /** 日志文件保留的最大行数 */
     private static final int MAX_LINES = 100;
 
-    /** 单线程落盘，避免 HTTP/Binder 线程各自同步读写同一个日志文件 */
+    /** 单线程落盘，避免遥控/Binder 线程各自同步读写同一个日志文件 */
     private static final ExecutorService WRITER = Executors.newSingleThreadExecutor(r -> {
         var thread = new Thread(r, "xp-log-writer");
         thread.setDaemon(true);

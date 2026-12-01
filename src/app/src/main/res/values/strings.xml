@@ -53,7 +53,7 @@
     <!-- 设置总览与分组 -->
     <string name="settings_subtitle_overview">状态、设备与连接</string>
     <string name="settings_title_connection">连接与触发</string>
-    <string name="settings_subtitle_connection">HTTP、Token、蓝牙、回调与限流</string>
+    <string name="settings_subtitle_connection">TCP 8791、Token、蓝牙与设备绑定</string>
     <string name="settings_title_call">来电与播报</string>
     <string name="settings_subtitle_call">联系人播报、声音与试听</string>
     <string name="settings_title_device">设备与诊断</string>

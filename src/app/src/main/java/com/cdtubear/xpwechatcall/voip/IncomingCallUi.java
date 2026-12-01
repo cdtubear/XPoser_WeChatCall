@@ -689,8 +689,10 @@ public final class IncomingCallUi {
 
     /** 全屏来电绿色接听键的候选比例，按实际分辨率换算 */
     private static final float[][] ANSWER_TAP_RATIOS = {
-        {0.789f, 0.855f},
+        // 10s 全屏视频来电实测：864,2035 能接起，852,2000 只被 UI 消费但不接听。
+        // 把已验证落点放第一，减少首次点空后等 2.2 秒重试的延迟。
         {0.800f, 0.870f},
+        {0.789f, 0.855f},
         {0.778f, 0.838f},
         {0.820f, 0.888f}
     };
@@ -965,8 +967,6 @@ public final class IncomingCallUi {
                 var h = root.getHeight();
                 var loc = new int[2];
                 root.getLocationOnScreen(loc);
-                LogHelp.i(TAG, "voip mini candidate " + root.getClass().getName()
-                    + " " + w + "x" + h + " at " + loc[0] + "," + loc[1]);
                 if (w < screenW * 0.10f || w > screenW * 0.38f
                     || h < screenH * 0.05f || h > screenH * 0.32f) {
                     continue;

@@ -1,9 +1,11 @@
 package com.cdtubear.xpwechatcall.trigger;
 
 import android.content.Context;
-import android.net.Uri;
 
 import com.cdtubear.xpwechatcall.BuildConfig;
+import com.cdtubear.xpwechatcall.OutgoingGuard;
+import com.cdtubear.xpwechatcall.remote.RemoteRuntime;
+import com.cdtubear.xpwechatcall.remote.RemoteState;
 import com.cdtubear.xpwechatcall.voip.VoipAnnouncer;
 import com.cdtubear.xpwechatcall.voip.VoipStore;
 import com.zgcwkj.comm.FriendIndex;
@@ -14,34 +16,21 @@ import com.zgcwkj.comm.TriggerContract;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 
 /**
- * 外部触发核心逻辑
+ * 遥控触发核心逻辑
  *
- * HTTP 服务与 ContentProvider 共用这一层，保证两条入口的行为完全一致。
+ * 手机是唯一状态源：设备意图经 RemoteSession 落到这里，不再有 HTTP 入口。
  */
 public final class TriggerApi {
 
     private static final String TAG = "XpWeChatCall";
-
-    public interface Listener {
-        void onTerminal(Context context, JSONObject record);
-    }
-
-    private static volatile Listener sListener;
+    /** 旧版点击后播报去重（当前发起链路不再使用） */
+    private static volatile String sLastOutgoingKey = "";
+    private static volatile long sLastOutgoingAt;
 
     private TriggerApi() {
-    }
-
-    public static void setListener(Listener listener) {
-        sListener = listener;
     }
 
     /**
@@ -87,30 +76,14 @@ public final class TriggerApi {
     }
 
     /**
-     * 发起通话
+     * 遥控链路发起通话
      *
-     * 参数：wxid 或 name 二选一，type=video/voice，request_id 可选，
-     * callback_url 可选，timeout_sec 可选，pick_first 可选。
+     * 只接受 wxid / name 与 type；不再接受 HTTP 回调、超时、pick_first 等旧参数。
+     * 这里同步完成点击，失败会直接把错误回给设备；成功则先返回 ACCEPTED。
      */
-    public static JSONObject startCall(Context context, JSONObject request) {
-        return startCall(context, request, false);
-    }
-
-    /**
-     * 发起通话
-     *
-     * @param fromBluetooth 蓝牙入口允许在 HTTP 关闭但蓝牙开启时发起
-     */
-    public static JSONObject startCall(Context context, JSONObject request, boolean fromBluetooth) {
+    public static JSONObject startCallRemote(Context context, JSONObject request) {
         if (request == null) {
             return error(TriggerContract.E_BAD_REQUEST, "json body is required");
-        }
-        if (fromBluetooth) {
-            if (!TriggerContract.isBtEnabled(context)) {
-                return error(TriggerContract.E_DISABLED, "bluetooth trigger is disabled");
-            }
-        } else if (!TriggerContract.isEnabled(context)) {
-            return error(TriggerContract.E_DISABLED, "external trigger is disabled");
         }
         if (!RootShell.isWeChatInstalled(context)) {
             return error(TriggerContract.E_WECHAT_NOT_INSTALLED, "WeChat is not installed");
@@ -120,6 +93,9 @@ public final class TriggerApi {
         if (type == null) {
             return error(TriggerContract.E_BAD_REQUEST, "type must be video or voice");
         }
+        if (hasActiveCall(context)) {
+            return error(TriggerContract.E_BUSY, "another call is in progress");
+        }
 
         var id = request.optString("request_id", "").trim();
         if (id.isEmpty()) {
@@ -128,7 +104,6 @@ public final class TriggerApi {
             return error(TriggerContract.E_BAD_REQUEST,
                 "request_id allows A-Z a-z 0-9 _ . : - and max 64 chars");
         }
-
         var existing = TriggerStore.get(context, id);
         if (existing != null) {
             var response = ok();
@@ -138,12 +113,6 @@ public final class TriggerApi {
             with(response, "wxid", existing.optString("wxid", ""));
             with(response, "type", existing.optString("type", type));
             return response;
-        }
-
-        var busy = TriggerStore.busyRequestId(context);
-        if (busy != null) {
-            return with(error(TriggerContract.E_BUSY, "another call is in progress"),
-                "current_request_id", busy);
         }
 
         var wxid = request.optString("wxid", "").trim();
@@ -171,7 +140,7 @@ public final class TriggerApi {
                     topCount++;
                 }
             }
-            if (topCount > 1 && !request.optBoolean("pick_first", false)) {
+            if (topCount > 1) {
                 var body = new JSONObject();
                 with(body, "candidates", list);
                 return with(error(TriggerContract.E_FRIEND_AMBIGUOUS,
@@ -184,29 +153,32 @@ public final class TriggerApi {
             return error(TriggerContract.E_BAD_REQUEST, "invalid wxid");
         }
 
-        var callback = request.optString("callback_url", "").trim();
-        if (!callback.isEmpty() && !callback.startsWith("http://") && !callback.startsWith("https://")) {
-            return error(TriggerContract.E_BAD_REQUEST, "callback_url must be http(s)");
-        }
-        if (callback.length() > 512) {
-            return error(TriggerContract.E_BAD_REQUEST, "callback_url is too long");
-        }
-        if (!callback.isEmpty() && !callbackAllowed(context, callback)) {
-            return error(TriggerContract.E_BAD_REQUEST,
-                "callback host is not in the whitelist configured in the app");
+        // 同一联系人正在播报/拉起或刚拨出不足 3 秒，直接拒绝第二次发起。
+        if (!OutgoingGuard.begin(wxid)) {
+            return error(TriggerContract.E_BUSY, "same contact is already starting");
         }
 
-        var timeout = request.optInt("timeout_sec", TriggerContract.timeoutSec(context));
-        timeout = Math.max(5, Math.min(timeout, 120));
+        TriggerStore.create(context, id, wxid, type);
+        LogHelp.i(TAG, "remote call id=" + id + " wxid=" + mask(wxid) + " type=" + type);
+        // 快捷方式/遥控会紧接着做发起前播报，先预热 TTS，避免首个字等引擎初始化。
+        VoipAnnouncer.prewarm(context);
+        if (VoipAnnouncer.outgoingGateEnabled(context)) {
+            var announceName = name;
+            if (announceName.isEmpty()) {
+                announceName = FriendIndex.displayName(context, wxid);
+            }
+            // 先完整播报，播完才拉起微信；开关关闭时这里不等待。
+            VoipAnnouncer.announceOutgoingAndWait(context, announceName,
+                TriggerContract.CALL_VIDEO.equals(type));
+        }
 
-        TriggerStore.create(context, id, wxid, type, timeout, callback,
-            fromBluetooth ? BtProtocol.SOURCE_BT : BtProtocol.SOURCE_HTTP);
-        LogHelp.i(TAG, "trigger accepted id=" + id + " wxid=" + mask(wxid) + " type=" + type);
-
-        final var requestId = id;
-        final var callType = type;
-        final var targetWxid = wxid;
-        new Thread(() -> launch(context, requestId, targetWxid, callType), "xp-trigger-launch").start();
+        var launched = launch(context, id, wxid, type);
+        if (launched != null) {
+            OutgoingGuard.release(wxid);
+            return launched;
+        }
+        OutgoingGuard.committed(wxid);
+        TriggerStore.update(context, id, TriggerContract.S_LAUNCHED, "", "");
 
         var response = ok();
         with(response, "request_id", id);
@@ -220,22 +192,63 @@ public final class TriggerApi {
     }
 
     /**
-     * 查询结果
+     * 旧版：微信进程点击“视频/语音通话”成功后请求模块播报。
+     * 1.3.18 起发起链路已改为“播报后再拨出”，本方法仅保留 Provider 兼容。
      */
-    public static JSONObject query(Context context, String requestId) {
-        if (requestId == null || requestId.trim().isEmpty()) {
-            return error(TriggerContract.E_BAD_REQUEST, "request_id is required");
+    public static JSONObject announceOutgoing(Context context, JSONObject request) {
+        if (context == null || request == null) {
+            return error(TriggerContract.E_BAD_REQUEST, "invalid outgoing announce");
         }
-        var id = requestId.trim();
-        var timedOut = TriggerStore.checkTimeout(context, id);
-        if (timedOut != null) {
-            onTerminal(context, timedOut);
+        var wxid = request.optString("wxid", "").trim();
+        var type = normalizeType(request.optString("type", TriggerContract.CALL_VIDEO));
+        if (type == null) {
+            type = TriggerContract.CALL_VIDEO;
         }
-        var record = TriggerStore.get(context, id);
-        if (record == null) {
-            return error(TriggerContract.E_NOT_FOUND, "request not found or expired");
+        var video = TriggerContract.CALL_VIDEO.equals(type);
+        if (!TriggerContract.voipAnnounce(context) || !TriggerContract.voipSound(context)) {
+            return ok();
         }
-        return with(ok(), "data", record);
+        var name = sanitizeName(request.optString("name", ""));
+        if (name.isEmpty() && !wxid.isEmpty()) {
+            name = FriendIndex.displayName(context, wxid);
+        }
+        var key = wxid + ":" + type;
+        var now = System.currentTimeMillis();
+        if (key.equals(sLastOutgoingKey) && now - sLastOutgoingAt < 2_000L) {
+            LogHelp.i(TAG, "outgoing announce skipped duplicate " + key);
+            return ok();
+        }
+        sLastOutgoingKey = key;
+        sLastOutgoingAt = now;
+        VoipAnnouncer.announceOutgoing(context, name, video);
+        return ok();
+    }
+
+    /**
+     * 微信通知消失（对方取消/本方挂断/接听切换）时立刻停播，
+     * 不等 2.8 秒的“通话是否仍在”宽限期结束。
+     */
+    public static JSONObject stopVoipAnnouncement(Context context) {
+        if (context == null) {
+            return error(TriggerContract.E_BAD_REQUEST, "no context");
+        }
+        LogHelp.i(TAG, "stop voip announcement requested by wechat");
+        VoipAnnouncer.stop(context);
+        return ok();
+    }
+
+    /** 是否已有通话或正在发起的去电，避免设备连按两下开出第二通。 */
+    private static boolean hasActiveCall(Context context) {
+        if (RemoteState.hasActiveOutgoing(context)) {
+            return true;
+        }
+        var voip = VoipStore.current(context);
+        if (voip == null) {
+            return false;
+        }
+        var state = voip.optString("state", "");
+        return TriggerContract.VS_RINGING.equals(state)
+            || TriggerContract.VS_ANSWERED.equals(state);
     }
 
     /**
@@ -247,21 +260,10 @@ public final class TriggerApi {
             response.put("module_version", BuildConfig.VERSION_NAME);
             response.put("enabled", TriggerContract.isEnabled(context));
             response.put("service_running", TriggerService.isRunning());
-            response.put("http_enabled", TriggerContract.isEnabled(context));
-            response.put("http_running", TriggerService.isHttpRunning());
-            response.put("bind", TriggerContract.bind(context));
-            response.put("port", TriggerContract.port(context));
+            response.put("remote_port", TriggerContract.REMOTE_PORT);
+            response.put("tcp_connected", RemoteRuntime.tcpConnected());
+            response.put("remote", TriggerService.remoteStatus());
             response.put("token_set", !TriggerContract.token(context).isEmpty());
-            response.put("bt_enabled", TriggerContract.isBtEnabled(context));
-            response.put("bt_running", TriggerService.isBluetoothRunning());
-            response.put("bt_advertising", TriggerService.isBluetoothAdvertising());
-            response.put("bt_connected", TriggerService.bluetoothConnectedCount());
-            response.put("bt_devices", TriggerService.bluetoothDevices());
-            response.put("bt_last_command", TriggerService.bluetoothLastCommand());
-            response.put("bt_last_result", TriggerService.bluetoothLastResult());
-            response.put("bt_service_uuid", BtProtocol.SERVICE_UUID.toString());
-            response.put("bt_rx_uuid", BtProtocol.RX_UUID.toString());
-            response.put("bt_tx_uuid", BtProtocol.TX_UUID.toString());
             response.put("root", RootShell.cachedRootGranted());
             response.put("root_status", RootShell.cachedRootStatus());
             response.put("wechat_installed", RootShell.isWeChatInstalled(context));
@@ -269,16 +271,14 @@ public final class TriggerApi {
             response.put("friends_synced_at", FriendSync.lastSyncTime(context));
             response.put("last_hook_report", TriggerContract.lastHookReport(context));
             response.put("auto_unlock", TriggerContract.autoUnlock(context));
-            response.put("timeout_sec", TriggerContract.timeoutSec(context));
             response.put("voip_announce", TriggerContract.voipAnnounce(context));
             response.put("voip_sound", TriggerContract.voipSound(context));
+            response.put("voip_speaker", TriggerContract.voipSpeaker(context));
             var voip = VoipStore.current(context);
             response.put("voip_ringing", voip != null
                 && TriggerContract.VS_RINGING.equals(voip.optString("state", "")));
             response.put("voip", voip == null ? JSONObject.NULL : voip);
-            var busy = TriggerStore.busyRequestId(context);
-            response.put("busy", busy != null);
-            response.put("current_request_id", busy == null ? "" : busy);
+            response.put("busy", hasActiveCall(context));
         } catch (Exception e) {
             return error(TriggerContract.E_INTERNAL, e.toString());
         }
@@ -308,9 +308,6 @@ public final class TriggerApi {
             return error(TriggerContract.E_NOT_FOUND, "request not found");
         }
         TriggerContract.setLastHookReport(context, System.currentTimeMillis());
-        if (TriggerContract.isTerminal(updated.optString("state", ""))) {
-            onTerminal(context, updated);
-        }
         return with(ok(), "data", updated);
     }
 
@@ -336,7 +333,6 @@ public final class TriggerApi {
             started = now;
         }
         var fresh = VoipStore.onIncoming(context, id, name, type, started);
-        TriggerService.invalidateStateCache();
         TriggerContract.setLastHookReport(context, now);
         if (fresh && TriggerContract.voipAnnounce(context)) {
             VoipAnnouncer.announce(context, name, type);
@@ -368,7 +364,6 @@ public final class TriggerApi {
             detail = detail.substring(0, 200);
         }
         VoipStore.onState(context, id, state, detail);
-        TriggerService.invalidateStateCache();
         TriggerContract.setLastHookReport(context, System.currentTimeMillis());
         if (!TriggerContract.VS_RINGING.equals(state)) {
             VoipAnnouncer.stop(context);
@@ -377,7 +372,7 @@ public final class TriggerApi {
     }
 
     /**
-     * 微信进程上报当前界面形态，便于 /v1/state 远程诊断。
+     * 微信进程上报当前界面形态，供遥控诊断。
      */
     public static JSONObject reportVoipSurface(Context context, JSONObject request) {
         var id = request == null ? "" : request.optString("call_id", "").trim();
@@ -386,8 +381,49 @@ public final class TriggerApi {
             return error(TriggerContract.E_BAD_REQUEST, "invalid call_id or surface");
         }
         VoipStore.onSurface(context, id, surface);
-        TriggerService.invalidateStateCache();
         return with(ok(), "surface", surface);
+    }
+
+    /**
+     * 微信进程轮询“取消未接通的去电”命令。
+     *
+     * @param since 上次看到取消请求的时间，只有更新的请求才返回 cancel=true
+     */
+    public static JSONObject pollOutgoingCancel(Context context, long since) {
+        var at = RemoteState.cancelAt(context);
+        var response = ok();
+        with(response, "cancel", at > since && RemoteState.hasActiveOutgoing(context));
+        with(response, "at", at);
+        return response;
+    }
+
+    /**
+     * 微信进程上报去电状态：ANSWERED / ENDED / CANCELLED。
+     */
+    public static JSONObject reportOutgoingState(Context context, JSONObject request) {
+        var state = request == null ? "" : request.optString("state", "").trim();
+        if (RemoteState.OUT_DIALING.equals(state)) {
+            // 模块发起时已写入 DIALING，这里只确认
+            return with(ok(), "state", state);
+        }
+        if (RemoteState.OUT_ANSWERED.equals(state)) {
+            RemoteState.markOutgoing(context, state);
+        } else if (RemoteState.OUT_ENDED.equals(state)
+            || RemoteState.OUT_CANCELLED.equals(state)
+            || RemoteState.OUT_ANSWERED.equals(state)) {
+            // 去电接通、被取消或对方未接，立即停掉“正在打…”的播报，避免
+            // 挂断/接通后还在念同一句。
+            VoipAnnouncer.stop(context);
+            if (RemoteState.OUT_ANSWERED.equals(state)) {
+                RemoteState.markOutgoing(context, state);
+            } else {
+                RemoteState.markOutgoing(context, state);
+                RemoteState.clearOutgoing(context);
+            }
+        } else {
+            return error(TriggerContract.E_BAD_REQUEST, "invalid outgoing state");
+        }
+        return with(ok(), "state", state);
     }
 
     /**
@@ -419,168 +455,61 @@ public final class TriggerApi {
     }
 
     /**
-     * 兼容旧调用：领取并返回命令文本；不再推荐，因为无法 ACK。
-     */
-    public static String pollVoipCommand(Context context, String callId) {
-        var claim = VoipStore.claimCommand(context,
-            callId == null ? "" : callId.trim());
-        return claim == null ? "" : claim.command;
-    }
-
-    /**
-     * 接听当前来电
-     */
-    public static JSONObject answerIncoming(Context context, JSONObject request,
-                                            boolean fromBluetooth) {
-        return answerIncoming(context, request, fromBluetooth, true);
-    }
-
-    /**
      * 接听当前来电
      *
      * 通过状态里写入 pending 命令，由微信进程轮询后点击界面「接听」，
      * 因此手机需要保持微信来电界面在前台（锁屏也可以）。
-     *
-     * @param requireEnabled false 时供本地通知按钮使用，不受外部触发总开关限制
      */
-    public static JSONObject answerIncoming(Context context, JSONObject request,
-                                            boolean fromBluetooth, boolean requireEnabled) {
-        if (requireEnabled) {
-            if (fromBluetooth) {
-                if (!TriggerContract.isBtEnabled(context)) {
-                    return error(TriggerContract.E_DISABLED, "bluetooth trigger is disabled");
-                }
-            } else if (!TriggerContract.isEnabled(context)) {
-                return error(TriggerContract.E_DISABLED, "external trigger is disabled");
-            }
-        }
-        var requested = request == null ? "" : request.optString("call_id", "").trim();
-        if (!requested.isEmpty() && !TriggerContract.isValidRequestId(requested)) {
-            return error(TriggerContract.E_BAD_REQUEST, "invalid call_id");
-        }
-        var id = VoipStore.requestAnswer(context, requested);
-        var current = VoipStore.current(context);
+    public static JSONObject answerIncomingRemote(Context context) {
+        var id = VoipStore.requestAnswer(context, "");
         if (id == null) {
+            var current = VoipStore.current(context);
             var response = error(TriggerContract.E_NOT_RINGING,
                 "no incoming WeChat call is ringing");
             with(response, "state", current == null ? "" : current.optString("state", ""));
-            with(response, "incoming", current == null ? JSONObject.NULL : current);
             return response;
         }
-        LogHelp.i(TAG, "voip answer accepted id=" + id
-            + " source=" + (fromBluetooth ? "bt" : "http"));
-        TriggerService.invalidateStateCache();
-        var response = ok();
-        with(response, "call_id", id);
-        with(response, "command_id", VoipStore.lastCommandId(context));
-        with(response, "command_epoch", VoipStore.commandEpoch(context));
-        with(response, "state", TriggerContract.S_ACCEPTED);
-        with(response, "action", "answer");
-        with(response, "source", fromBluetooth ? BtProtocol.SOURCE_BT : "http");
-        return response;
+        LogHelp.i(TAG, "voip answer accepted id=" + id);
+        return commandAccepted(context, id, "answer");
     }
 
     /**
      * 结束当前通话：响铃中自动拒接，已接通自动挂断。
      */
-    public static JSONObject endCall(Context context, JSONObject request,
-                                     boolean fromBluetooth) {
+    public static JSONObject endCurrentRemote(Context context) {
         var current = VoipStore.current(context);
         var state = current == null ? "" : current.optString("state", "");
+        String id;
+        String action;
         if (TriggerContract.VS_RINGING.equals(state)) {
-            return commandIncoming(context, request, fromBluetooth,
-                TriggerContract.COMMAND_REJECT, "reject", true);
-        }
-        if (TriggerContract.VS_ANSWERED.equals(state)) {
-            return commandIncoming(context, request, fromBluetooth,
-                TriggerContract.COMMAND_HANGUP, "hangup", false);
-        }
-        var response = error(TriggerContract.E_BUSY,
-            "no ringing or connected WeChat call to end");
-        with(response, "state", state);
-        with(response, "incoming", current == null ? JSONObject.NULL : current);
-        return response;
-    }
-
-    private static JSONObject commandIncoming(Context context, JSONObject request,
-                                              boolean fromBluetooth, String command,
-                                              String action, boolean requireRinging) {
-        if (fromBluetooth) {
-            if (!TriggerContract.isBtEnabled(context)) {
-                return error(TriggerContract.E_DISABLED, "bluetooth trigger is disabled");
-            }
-        } else if (!TriggerContract.isEnabled(context)) {
-            return error(TriggerContract.E_DISABLED, "external trigger is disabled");
-        }
-        var requested = request == null ? "" : request.optString("call_id", "").trim();
-        if (!requested.isEmpty() && !TriggerContract.isValidRequestId(requested)) {
-            return error(TriggerContract.E_BAD_REQUEST, "invalid call_id");
-        }
-        var id = requireRinging
-            ? (TriggerContract.COMMAND_REJECT.equals(command)
-                ? VoipStore.requestReject(context, requested)
-                : VoipStore.requestAnswer(context, requested))
-            : VoipStore.requestHangup(context, requested);
-        if (id == null) {
-            var current = VoipStore.current(context);
-            var response = error(requireRinging
-                ? TriggerContract.E_NOT_RINGING : TriggerContract.E_BUSY,
-                requireRinging ? "no incoming WeChat call is ringing"
-                    : "no connected WeChat call to hang up");
-            with(response, "state", current == null ? "" : current.optString("state", ""));
-            with(response, "incoming", current == null ? JSONObject.NULL : current);
+            id = VoipStore.requestReject(context, "");
+            action = "reject";
+        } else if (TriggerContract.VS_ANSWERED.equals(state)) {
+            id = VoipStore.requestHangup(context, "");
+            action = "hangup";
+        } else {
+            var response = error(TriggerContract.E_BUSY,
+                "no ringing or connected WeChat call to end");
+            with(response, "state", state);
             return response;
         }
-        LogHelp.i(TAG, "voip " + action + " accepted id=" + id
-            + " source=" + (fromBluetooth ? "bt" : "http"));
-        TriggerService.invalidateStateCache();
+        if (id == null) {
+            var response = error(TriggerContract.E_BUSY,
+                "no ringing or connected WeChat call to end");
+            with(response, "state", state);
+            return response;
+        }
+        LogHelp.i(TAG, "voip " + action + " accepted id=" + id);
+        return commandAccepted(context, id, action);
+    }
+
+    private static JSONObject commandAccepted(Context context, String id, String action) {
         var response = ok();
         with(response, "call_id", id);
         with(response, "command_id", VoipStore.lastCommandId(context));
         with(response, "command_epoch", VoipStore.commandEpoch(context));
         with(response, "state", TriggerContract.S_ACCEPTED);
         with(response, "action", action);
-        with(response, "source", fromBluetooth ? BtProtocol.SOURCE_BT : "http");
-        return response;
-    }
-
-    /**
-     * 查询最近一通来电，用于外部轮询来电事件
-     */
-    public static JSONObject incoming(Context context) {
-        var current = VoipStore.current(context);
-        var response = ok();
-        with(response, "incoming", current == null ? JSONObject.NULL : current);
-        with(response, "state", current == null ? "" : current.optString("state", ""));
-        return response;
-    }
-
-    /**
-     * 轻量只读状态：给轮询和诊断页用，避免 /v1/incoming 被限流。
-     */
-    public static JSONObject state(Context context) {
-        var response = ok();
-        try {
-            response.put("module_version", BuildConfig.VERSION_NAME);
-            response.put("enabled", TriggerContract.isEnabled(context));
-            response.put("http_running", TriggerService.isHttpRunning());
-            response.put("bt_running", TriggerService.isBluetoothRunning());
-            response.put("bt_connected", TriggerService.bluetoothConnectedCount());
-            response.put("root", RootShell.cachedRootGranted());
-            response.put("root_status", RootShell.cachedRootStatus());
-            response.put("wechat_installed", RootShell.isWeChatInstalled(context));
-            response.put("last_hook_report", TriggerContract.lastHookReport(context));
-            response.put("rate_limit", TriggerContract.rateLimit(context));
-            response.put("command_id", VoipStore.lastCommandId(context));
-            response.put("command_epoch", VoipStore.commandEpoch(context));
-            var voip = VoipStore.current(context);
-            response.put("voip", voip == null ? JSONObject.NULL : voip);
-            response.put("state", voip == null ? "" : voip.optString("state", ""));
-            response.put("surface", voip == null ? "" : voip.optString("surface", ""));
-            response.put("incoming", voip == null ? JSONObject.NULL : voip);
-        } catch (Exception e) {
-            return error(TriggerContract.E_INTERNAL, e.toString());
-        }
         return response;
     }
 
@@ -595,163 +524,43 @@ public final class TriggerApi {
         return value.length() <= 40 ? value : value.substring(0, 40);
     }
 
-    private static void launch(Context context, String requestId, String wxid, String type) {
+    /**
+     * 同步点击微信发起通话；失败返回错误 JSON，成功返回 null。
+     */
+    private static JSONObject launch(Context context, String requestId, String wxid, String type) {
         try {
             if (!RootShell.hasRoot(context)) {
-                fail(context, requestId, TriggerContract.E_ROOT_DENIED,
+                return fail(context, requestId, TriggerContract.E_ROOT_DENIED,
                     "root is not granted");
-                return;
             }
             if (TriggerContract.autoUnlock(context)) {
                 if (!RootShell.wakeAndUnlock(context)) {
-                    fail(context, requestId, TriggerContract.E_DEVICE_LOCKED,
+                    return fail(context, requestId, TriggerContract.E_DEVICE_LOCKED,
                         "device is still locked after wake/unlock attempt");
-                    return;
                 }
             } else if (RootShell.isDeviceLocked(context)) {
-                fail(context, requestId, TriggerContract.E_DEVICE_LOCKED,
+                return fail(context, requestId, TriggerContract.E_DEVICE_LOCKED,
                     "device is locked and auto unlock is disabled");
-                return;
             }
             var result = RootShell.launchWeChat(wxid, type, requestId);
             if (!result.ok) {
-                fail(context, requestId, TriggerContract.E_LAUNCH_BLOCKED, shorten(result.output));
-                return;
+                return fail(context, requestId, TriggerContract.E_LAUNCH_BLOCKED,
+                    shorten(result.output));
             }
-            TriggerStore.update(context, requestId, TriggerContract.S_LAUNCHED, null, null);
             LogHelp.i(TAG, "wechat launched id=" + requestId);
+            return null;
         } catch (Throwable e) {
             LogHelp.e(TAG, "launch failed: " + e.getMessage(), e);
-            fail(context, requestId, TriggerContract.E_INTERNAL, e.toString());
+            return fail(context, requestId, TriggerContract.E_INTERNAL, e.toString());
         }
     }
 
-    private static void fail(Context context, String requestId, String error, String detail) {
-        var record = TriggerStore.update(context, requestId, TriggerContract.S_FAILED, error, detail);
+    private static JSONObject fail(Context context, String requestId, String error, String detail) {
+        TriggerStore.update(context, requestId, TriggerContract.S_FAILED, error, detail);
         LogHelp.w(TAG, "trigger failed id=" + requestId + " error=" + error + " detail=" + detail);
-        if (record != null) {
-            onTerminal(context, record);
-        }
+        return error(error, detail == null ? "" : detail);
     }
 
-    /**
-     * 由 HTTP 服务的超时扫描调用
-     */
-    public static void notifyTerminal(Context context, JSONObject record) {
-        onTerminal(context, record);
-    }
-
-    /**
-     * 终态回调：先通知本地监听（蓝牙），再领取发送权异步发送 HTTP 回调
-     */
-    private static void onTerminal(Context context, JSONObject record) {
-        // 本地监听（蓝牙终态）始终通知，与是否配置 HTTP 回调无关
-        var listener = sListener;
-        if (listener != null) {
-            listener.onTerminal(context, record);
-        }
-        var id = record.optString("request_id", "");
-        var callback = record.optString("callback", "");
-        if (callback.isEmpty()) {
-            return;
-        }
-        if (!callbackAllowed(context, callback)) {
-            LogHelp.w(TAG, "callback host not allowed: " + callback);
-            return;
-        }
-        var claimed = TriggerStore.claimCallback(context, id);
-        if (claimed == null) {
-            return;
-        }
-        // 回调是网络请求，必须放到后台线程
-        new Thread(() -> dispatchCallback(context, claimed), "xp-callback").start();
-    }
-
-    /**
-     * 由 HTTP 服务在后台线程调用
-     */
-    public static void dispatchCallback(Context context, JSONObject record) {
-        var url = record.optString("callback", "");
-        if (url.isEmpty()) {
-            return;
-        }
-        var payload = record.toString();
-        var signature = hmacHex(TriggerContract.token(context), payload);
-        for (var attempt = 0; attempt < 3; attempt++) {
-            HttpURLConnection connection = null;
-            try {
-                connection = (HttpURLConnection) new URL(url).openConnection();
-                connection.setRequestMethod("POST");
-                connection.setConnectTimeout(5000);
-                connection.setReadTimeout(5000);
-                connection.setDoOutput(true);
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                connection.setRequestProperty("X-Xp-Request-Id",
-                    record.optString("request_id", ""));
-                connection.setRequestProperty("X-Xp-Signature", "sha256=" + signature);
-                try (OutputStream out = connection.getOutputStream()) {
-                    out.write(payload.getBytes(StandardCharsets.UTF_8));
-                    out.flush();
-                }
-                var code = connection.getResponseCode();
-                if (code >= 200 && code < 300) {
-                    LogHelp.i(TAG, "callback delivered id="
-                        + record.optString("request_id", "") + " code=" + code);
-                    return;
-                }
-                LogHelp.w(TAG, "callback failed code=" + code + " attempt=" + attempt);
-            } catch (Throwable e) {
-                LogHelp.w(TAG, "callback error attempt=" + attempt + ": " + e.getMessage());
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
-            }
-            try {
-                Thread.sleep(1000L * (attempt + 1));
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-        }
-    }
-
-    private static boolean callbackAllowed(Context context, String url) {
-        var hosts = TriggerContract.callbackHosts(context);
-        if (hosts.isEmpty()) {
-            return false;
-        }
-        String host;
-        try {
-            host = Uri.parse(url).getHost();
-        } catch (Exception e) {
-            return false;
-        }
-        if (host == null || host.isEmpty()) {
-            return false;
-        }
-        for (var item : hosts.split(",")) {
-            if (item.trim().equalsIgnoreCase(host)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static String hmacHex(String secret, String payload) {
-        try {
-            var mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            var bytes = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
-            var sb = new StringBuilder(bytes.length * 2);
-            for (var b : bytes) {
-                sb.append(String.format("%02x", b & 0xFF));
-            }
-            return sb.toString();
-        } catch (Exception e) {
-            return "";
-        }
-    }
 
     private static String normalizeType(String type) {
         var value = TriggerContract.lower(type);

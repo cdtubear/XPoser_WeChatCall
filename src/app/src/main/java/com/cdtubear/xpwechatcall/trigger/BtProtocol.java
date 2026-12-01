@@ -9,7 +9,6 @@ import com.zgcwkj.comm.TriggerContract;
 import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import java.util.UUID;
 
 /**
@@ -35,23 +34,6 @@ public final class BtProtocol {
 
     /** 单条指令最大字节数，超过后丢弃当前缓冲 */
     public static final int MAX_FRAME = 1024;
-
-    /** 请求来源，写入 TriggerStore，用于决定终态是否回传 BLE */
-    public static final String SOURCE_BT = "bt";
-    public static final String SOURCE_HTTP = "http";
-
-    /** 指令动作 */
-    public static final String ACTION_CALL = "call";
-    public static final String ACTION_QUERY = "query";
-    public static final String ACTION_HEALTH = "health";
-    public static final String ACTION_STATE = "state";
-    public static final String ACTION_FRIENDS = "friends";
-    public static final String ACTION_RESOLVE = "resolve";
-    public static final String ACTION_INCOMING = "incoming";
-    public static final String ACTION_ANSWER = "answer";
-    public static final String ACTION_END = "end";
-    public static final String ACTION_PING = "ping";
-    public static final String ACTION_HELP = "help";
 
     private BtProtocol() {
     }
@@ -101,15 +83,6 @@ public final class BtProtocol {
             result |= a[i] ^ b[i];
         }
         return result == 0;
-    }
-
-    /**
-     * 生成请求标识，格式与 HTTP 接口保持一致
-     */
-    public static String newRequestId() {
-        var random = new SecureRandom();
-        return "bt_" + System.currentTimeMillis() + "_"
-            + Integer.toHexString(random.nextInt() & 0xFFFFFF);
     }
 
     /**

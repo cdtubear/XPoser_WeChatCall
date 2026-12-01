@@ -55,7 +55,7 @@ import java.util.Locale;
 /**
  * 设置页
  *
- * 管理 Token、监听地址、自动解锁、限流、结果回调与蓝牙触发。
+ * 管理 Token、TCP 8791 / BLE 遥控链路、自动解锁、看门狗与来电播报。
  * 与首页、日志同级，通过同一套底部导航切换。
  */
 public class TriggerSettingsActivity extends Activity {
@@ -73,9 +73,10 @@ public class TriggerSettingsActivity extends Activity {
 
     private Switch swUnlock;
     private Switch swWatchdog;
-    private Switch swBt;
     private Switch swVoipAnnounce;
+    private Switch swOutgoingBefore;
     private Switch swVoipSound;
+    private Switch swVoipSpeaker;
     private TextView tvVoipStatus;
     private TextView tvStatus;
     private TextView tvToken;
@@ -90,16 +91,12 @@ public class TriggerSettingsActivity extends Activity {
     private TextView tvRootResult;
     private TextView tvDiagSummary;
     private TextView tvUnsaved;
-    private EditText etBind;
-    private EditText etPort;
-    private EditText etRate;
-    private EditText etTimeout;
-    private EditText etCallback;
-    private EditText etPackages;
-    private EditText etAllowedIps;
     private LinearLayout llBtDevices;
+    private LinearLayout llRemoteDevices;
     private LinearLayout bottomAction;
     private TextView tvBtDevicesEmpty;
+    private TextView tvRemoteDevicesEmpty;
+    private TextView tvRemoteSummary;
     private TextView tvUpdateVersion;
     private TextView tvDiag;
     private TextView btnDiagExpand;
@@ -212,16 +209,10 @@ public class TriggerSettingsActivity extends Activity {
     private void discardConfigChanges() {
         syncingUi = true;
         swUnlock.setChecked(TriggerContract.autoUnlock(this));
-        swBt.setChecked(TriggerContract.isBtEnabled(this));
         swVoipAnnounce.setChecked(TriggerContract.voipAnnounce(this));
+        swOutgoingBefore.setChecked(TriggerContract.outgoingAnnounceBeforeCall(this));
         swVoipSound.setChecked(TriggerContract.voipSound(this));
-        etBind.setText(TriggerContract.bind(this));
-        etPort.setText(String.valueOf(TriggerContract.port(this)));
-        etRate.setText(String.valueOf(TriggerContract.rateLimit(this)));
-        etTimeout.setText(String.valueOf(TriggerContract.timeoutSec(this)));
-        etCallback.setText(TriggerContract.callbackHosts(this));
-        etPackages.setText(TriggerContract.allowedPackages(this));
-        etAllowedIps.setText(TriggerContract.allowedIps(this));
+        swVoipSpeaker.setChecked(TriggerContract.voipSpeaker(this));
         syncingUi = false;
         updateDirtyState();
         renderVoipStatus();
@@ -244,9 +235,10 @@ public class TriggerSettingsActivity extends Activity {
         if (!preserveDraft) {
             syncingUi = true;
             swUnlock.setChecked(TriggerContract.autoUnlock(this));
-            swBt.setChecked(TriggerContract.isBtEnabled(this));
             swVoipAnnounce.setChecked(TriggerContract.voipAnnounce(this));
+            swOutgoingBefore.setChecked(TriggerContract.outgoingAnnounceBeforeCall(this));
             swVoipSound.setChecked(TriggerContract.voipSound(this));
+            swVoipSpeaker.setChecked(TriggerContract.voipSpeaker(this));
             syncingUi = false;
         }
         updateStatus();
@@ -272,9 +264,10 @@ public class TriggerSettingsActivity extends Activity {
     private void bindViews() {
         swUnlock = findViewById(R.id.sw_unlock);
         swWatchdog = findViewById(R.id.sw_watchdog);
-        swBt = findViewById(R.id.sw_bt);
         swVoipAnnounce = findViewById(R.id.sw_voip_announce);
+        swOutgoingBefore = findViewById(R.id.sw_outgoing_before);
         swVoipSound = findViewById(R.id.sw_voip_sound);
+        swVoipSpeaker = findViewById(R.id.sw_voip_speaker);
         tvVoipStatus = findViewById(R.id.tv_voip_status);
         tvStatus = findViewById(R.id.tv_status);
         tvToken = findViewById(R.id.tv_token);
@@ -289,16 +282,12 @@ public class TriggerSettingsActivity extends Activity {
         tvRootResult = findViewById(R.id.tv_root_result);
         tvDiagSummary = findViewById(R.id.tv_diag_summary);
         tvUnsaved = findViewById(R.id.tv_unsaved);
-        etBind = findViewById(R.id.et_bind);
-        etPort = findViewById(R.id.et_port);
-        etRate = findViewById(R.id.et_rate);
-        etTimeout = findViewById(R.id.et_timeout);
-        etCallback = findViewById(R.id.et_callback);
-        etPackages = findViewById(R.id.et_packages);
-        etAllowedIps = findViewById(R.id.et_allowed_ips);
         llBtDevices = findViewById(R.id.ll_bt_devices);
+        llRemoteDevices = findViewById(R.id.ll_remote_devices);
         bottomAction = findViewById(R.id.bottom_action);
         tvBtDevicesEmpty = findViewById(R.id.tv_bt_devices_empty);
+        tvRemoteDevicesEmpty = findViewById(R.id.tv_remote_devices_empty);
+        tvRemoteSummary = findViewById(R.id.tv_remote_summary);
         tvUpdateVersion = findViewById(R.id.tv_update_version);
         tvDiag = findViewById(R.id.tv_diag);
         btnDiagExpand = findViewById(R.id.btn_diag_expand);
@@ -344,6 +333,8 @@ public class TriggerSettingsActivity extends Activity {
         pageTitle.setText(SettingsSections.TITLES[page]);
         pageSubtitle.setText(SettingsSections.SUBTITLES[page]);
         btnBack.setVisibility(page == SettingsSections.OVERVIEW ? View.GONE : View.VISIBLE);
+        // 详情页标题较长，顶部状态胶囊只在总览显示；详情页的状态在“服务状态”卡片里
+        tvStatus.setVisibility(page == SettingsSections.OVERVIEW ? View.VISIBLE : View.GONE);
         var scroll = findViewById(R.id.scroll);
         if (scroll != null) {
             scroll.scrollTo(0, 0);
@@ -439,17 +430,11 @@ public class TriggerSettingsActivity extends Activity {
 
     private void loadSettings() {
         swUnlock.setChecked(TriggerContract.autoUnlock(this));
-        swBt.setChecked(TriggerContract.isBtEnabled(this));
         swVoipAnnounce.setChecked(TriggerContract.voipAnnounce(this));
+        swOutgoingBefore.setChecked(TriggerContract.outgoingAnnounceBeforeCall(this));
         swVoipSound.setChecked(TriggerContract.voipSound(this));
+        swVoipSpeaker.setChecked(TriggerContract.voipSpeaker(this));
         tvToken.setText(TriggerContract.token(this));
-        etBind.setText(TriggerContract.bind(this));
-        etPort.setText(String.valueOf(TriggerContract.port(this)));
-        etRate.setText(String.valueOf(TriggerContract.rateLimit(this)));
-        etTimeout.setText(String.valueOf(TriggerContract.timeoutSec(this)));
-        etCallback.setText(TriggerContract.callbackHosts(this));
-        etPackages.setText(TriggerContract.allowedPackages(this));
-        etAllowedIps.setText(TriggerContract.allowedIps(this));
         tvOverviewDevice.setText(Build.MODEL + " · Android " + Build.VERSION.RELEASE);
         updateStatus();
         updateBtStatus();
@@ -515,12 +500,12 @@ public class TriggerSettingsActivity extends Activity {
                 updateDirtyState();
             }
         });
-        swBt.setOnCheckedChangeListener((buttonView, isChecked) -> {
+        swVoipAnnounce.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (!syncingUi) {
                 updateDirtyState();
             }
         });
-        swVoipAnnounce.setOnCheckedChangeListener((buttonView, isChecked) -> {
+        swOutgoingBefore.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (!syncingUi) {
                 updateDirtyState();
             }
@@ -530,37 +515,15 @@ public class TriggerSettingsActivity extends Activity {
                 updateDirtyState();
             }
         });
+        swVoipSpeaker.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (!syncingUi) {
+                updateDirtyState();
+            }
+        });
         // 看门狗是安装/卸载操作，不是配置项，保持立即执行。
         swWatchdog.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (!syncingUi) {
                 toggleWatchdog(isChecked);
-            }
-        });
-
-        watch(etBind);
-        watch(etPort);
-        watch(etRate);
-        watch(etTimeout);
-        watch(etCallback);
-        watch(etPackages);
-        watch(etAllowedIps);
-    }
-
-    private void watch(EditText field) {
-        field.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-            }
-
-            @Override
-            public void afterTextChanged(Editable s) {
-                if (!syncingUi) {
-                    updateDirtyState();
-                }
             }
         });
     }
@@ -582,20 +545,10 @@ public class TriggerSettingsActivity extends Activity {
 
     private boolean hasUnsavedChanges() {
         return swUnlock.isChecked() != TriggerContract.autoUnlock(this)
-            || swBt.isChecked() != TriggerContract.isBtEnabled(this)
             || swVoipAnnounce.isChecked() != TriggerContract.voipAnnounce(this)
+            || swOutgoingBefore.isChecked() != TriggerContract.outgoingAnnounceBeforeCall(this)
             || swVoipSound.isChecked() != TriggerContract.voipSound(this)
-            || !sameText(etBind, TriggerContract.bind(this))
-            || !sameText(etPort, String.valueOf(TriggerContract.port(this)))
-            || !sameText(etRate, String.valueOf(TriggerContract.rateLimit(this)))
-            || !sameText(etTimeout, String.valueOf(TriggerContract.timeoutSec(this)))
-            || !sameText(etCallback, TriggerContract.callbackHosts(this))
-            || !sameText(etPackages, TriggerContract.allowedPackages(this))
-            || !sameText(etAllowedIps, TriggerContract.allowedIps(this));
-    }
-
-    private static boolean sameText(EditText field, String value) {
-        return field.getText().toString().trim().equals(value == null ? "" : value.trim());
+            || swVoipSpeaker.isChecked() != TriggerContract.voipSpeaker(this);
     }
 
 
@@ -611,7 +564,7 @@ public class TriggerSettingsActivity extends Activity {
     private void confirmResetToken() {
         new AlertDialog.Builder(this)
             .setTitle("重置 Token")
-            .setMessage("重置后所有旧调用方会立即失效，需要更新 webhook 配置。")
+            .setMessage("重置后设备上的旧 Token 会立即失效，需要在设备网页重新填写。")
             .setPositiveButton("重置", (dialog, which) -> {
                 TriggerContract.prefs(this).edit()
                     .putString(TriggerContract.K_TOKEN, TriggerContract.newToken())
@@ -630,16 +583,10 @@ public class TriggerSettingsActivity extends Activity {
         if (serviceBusy) {
             return;
         }
-        var active = TriggerContract.isEnabled(this) || TriggerContract.isBtEnabled(this);
+        var active = TriggerContract.isEnabled(this);
         if (active) {
             setServiceBusy(true);
-            syncingUi = true;
-            swBt.setChecked(false);
-            syncingUi = false;
-            TriggerContract.prefs(this).edit()
-                .putBoolean(TriggerContract.K_ENABLED, false)
-                .putBoolean(TriggerContract.K_BT_ENABLED, false)
-                .commit();
+            TriggerContract.setEnabled(this, false);
             TriggerService.stop(this);
             updateStatus();
             updateDirtyState();
@@ -654,7 +601,8 @@ public class TriggerSettingsActivity extends Activity {
 
         setServiceBusy(true);
         TriggerContract.setEnabled(this, true);
-        requestRuntimePermissions(TriggerContract.isBtEnabled(this));
+        // 新设计 BLE 与遥控服务同开关，始终随服务启动。
+        requestRuntimePermissions(true);
         ensureKeepAliveOnEnable();
         new Handler(Looper.getMainLooper()).postDelayed(() -> {
             try {
@@ -673,59 +621,21 @@ public class TriggerSettingsActivity extends Activity {
     }
 
     private void saveAndApply(String successMessage) {
-        int port;
-        int rate;
-        int timeout;
-        try {
-            port = Integer.parseInt(etPort.getText().toString().trim());
-            rate = Integer.parseInt(etRate.getText().toString().trim());
-            timeout = Integer.parseInt(etTimeout.getText().toString().trim());
-        } catch (Exception e) {
-            toast("端口、限流、超时必须是数字");
-            return;
-        }
-        if (port < 1024 || port > 65535) {
-            toast("端口范围 1024-65535");
-            return;
-        }
-        var bind = etBind.getText().toString().trim();
-        rate = Math.max(0, Math.min(rate, 1000));
-        timeout = Math.max(5, Math.min(timeout, 120));
-        syncingUi = true;
-        if (bind.isEmpty()) {
-            bind = TriggerContract.DEF_BIND;
-            etBind.setText(bind);
-        }
-        etRate.setText(String.valueOf(rate));
-        etTimeout.setText(String.valueOf(timeout));
-        syncingUi = false;
-
         // 服务启停是操作，配置表单只负责持久化当前值。
         var enabled = TriggerContract.isEnabled(this);
-        var btEnabled = swBt.isChecked();
         TriggerContract.prefs(this).edit()
-            .putBoolean(TriggerContract.K_ENABLED, enabled)
-            .putBoolean(TriggerContract.K_BT_ENABLED, btEnabled)
-            .putString(TriggerContract.K_BIND, bind)
-            .putInt(TriggerContract.K_PORT, port)
             .putBoolean(TriggerContract.K_AUTO_UNLOCK, swUnlock.isChecked())
-            .putInt(TriggerContract.K_RATE_LIMIT, rate)
-            .putInt(TriggerContract.K_TIMEOUT, timeout)
-            .putString(TriggerContract.K_CALLBACK_HOSTS,
-                etCallback.getText().toString().trim())
-            .putString(TriggerContract.K_ALLOWED_PACKAGES,
-                etPackages.getText().toString().trim())
-            .putString(TriggerContract.K_ALLOWED_IPS,
-                etAllowedIps.getText().toString().trim())
             .putBoolean(TriggerContract.K_VOIP_ANNOUNCE, swVoipAnnounce.isChecked())
+            .putBoolean(TriggerContract.K_OUTGOING_ANNOUNCE_BEFORE, swOutgoingBefore.isChecked())
             .putBoolean(TriggerContract.K_VOIP_SOUND, swVoipSound.isChecked())
+            .putBoolean(TriggerContract.K_VOIP_SPEAKER, swVoipSpeaker.isChecked())
             .commit();
 
-        // 先停止旧服务，确保新地址/端口/蓝牙状态生效
+        // 重启服务，让自动解锁/播报配置立即生效。
         TriggerService.stop(this);
-        if (enabled || btEnabled) {
-            requestRuntimePermissions(btEnabled);
-            if (btEnabled && hasBluetoothPermissions() && !isBluetoothOn()) {
+        if (enabled) {
+            requestRuntimePermissions(true);
+            if (hasBluetoothPermissions() && !isBluetoothOn()) {
                 toast("请先打开系统蓝牙，开启后服务会自动广播");
             }
             ensureKeepAliveOnEnable();
@@ -744,6 +654,9 @@ public class TriggerSettingsActivity extends Activity {
             VoipAnnouncer.silence(this);
         }
         VoipAnnouncer.applySoundMode(this, swVoipSound.isChecked());
+        if (!swOutgoingBefore.isChecked()) {
+            VoipAnnouncer.stop(this);
+        }
         updateHint();
         updateDirtyState();
         renderVoipStatus();
@@ -777,7 +690,7 @@ public class TriggerSettingsActivity extends Activity {
 
 
     /**
-     * 开启外部触发时顺带申请保活：root 静默加白名单；看门狗按开关状态安装
+     * 开启遥控总开关时顺带申请保活：root 静默加白名单；看门狗按开关状态安装
      */
     private void ensureKeepAliveOnEnable() {
         final var wantWatchdog = swWatchdog.isChecked();
@@ -950,18 +863,11 @@ public class TriggerSettingsActivity extends Activity {
         if (requestCode != REQ_PERMISSIONS) {
             return;
         }
-        // 通知权限被拒不影响服务运行；这里只关心蓝牙权限是否满足
-        if (TriggerContract.isBtEnabled(this) && !hasBluetoothPermissions()) {
-            toast("未授予蓝牙权限，蓝牙触发无法启动");
-            syncingUi = true;
-            swBt.setChecked(false);
-            syncingUi = false;
-            TriggerContract.setBtEnabled(this, false);
-            if (!TriggerContract.isEnabled(this)) {
-                TriggerService.stop(this);
-            }
-        } else if (TriggerContract.isEnabled(this) || TriggerContract.isBtEnabled(this)) {
-            if (TriggerContract.isBtEnabled(this) && !isBluetoothOn()) {
+        // 通知权限被拒不影响服务运行；蓝牙权限缺失时 TCP 仍可用，但 BLE 兜底不可用
+        if (!hasBluetoothPermissions()) {
+            toast("未授予蓝牙权限，BLE 兜底不可用");
+        } else if (TriggerContract.isEnabled(this)) {
+            if (!isBluetoothOn()) {
                 toast("蓝牙未打开，打开后服务会自动广播");
             }
             try {
@@ -991,17 +897,13 @@ public class TriggerSettingsActivity extends Activity {
         var text = "Service\n" + BtProtocol.SERVICE_UUID
             + "\n\nRX（设备写入）\n" + BtProtocol.RX_UUID
             + "\n\nTX（设备订阅 Notify）\n" + BtProtocol.TX_UUID
-            + "\n\n指令为 UTF-8 JSON，以 \\n 结尾，单帧不超过 1024 字节：\n"
-            + "{\"token\":\"<TOKEN>\",\"action\":\"call\","
-            + "\"wxid\":\"wxid_abc123\",\"type\":\"video\"}\n\n"
-            + "{\"token\":\"<TOKEN>\",\"action\":\"end\"}\n\n"
-            + "可用 action：call / query / health / friends / resolve / incoming / answer / end / ping / help\n\n"
-            + "响应直接通过 TX Notify 返回；超过 MTU 时自动分片，"
-            + "格式为 @序号/总数:内容，按序号拼接即可。\n\n"
-            + "通话结束后会额外收到终态：\n"
-            + "{\"event\":\"result\",\"ok\":true,\"data\":{...}}\n\n"
-            + "完整文档见仓库 docs/bluetooth.md。";
-        showDialog("蓝牙触发协议", text);
+            + "\n\nBLE 是遥控 TCP 8791 的兜底链路，不再单独使用 action 指令：\n"
+            + "hello → ready（鉴权与设备绑定）\n"
+            + "act（按键意图，带 sess/seq）→ ack / res\n"
+            + "state（手机状态事件，双发到 TCP 与 BLE）\n\n"
+            + "设备只发意图、不持有 call_id；手机是唯一状态源。\n"
+            + "超过 MTU 时按 @序号/总数:内容 分片。";
+        showDialog("遥控与 BLE 协议", text);
     }
 
     /**
@@ -1015,23 +917,18 @@ public class TriggerSettingsActivity extends Activity {
         new Thread(() -> {
             try {
                 var json = TriggerApi.health(this);
-                var http = json.optBoolean("http_running");
-                var bt = json.optBoolean("bt_advertising")
-                    || json.optBoolean("bt_running");
-                var port = TriggerContract.port(this);
+                var tcp = json.optBoolean("tcp_connected");
+                var bt = json.optBoolean("bt_running");
+                var running = json.optBoolean("service_running");
                 var ok = json.has("ok");
                 var text = new StringBuilder();
-                if (!http && !bt) {
+                if (!running) {
                     text.append("服务未运行 · 请先启动服务");
                     ok = false;
                 } else {
                     text.append(ok ? "连接正常" : "连接异常");
-                    if (http) {
-                        text.append(" · HTTP :").append(port);
-                    }
-                    if (bt) {
-                        text.append(" · BLE 已就绪");
-                    }
+                    text.append(" · ").append(tcp ? "TCP 已连接" : "TCP 等待");
+                    text.append(bt ? " · BLE 已就绪" : " · BLE 启动中");
                     if (!ok) {
                         text.append(" · ").append(json.optString("error", "未返回健康状态"));
                     }
@@ -1107,34 +1004,164 @@ public class TriggerSettingsActivity extends Activity {
     }
 
     private void updateStatus() {
-        var http = TriggerContract.isEnabled(this);
-        var bt = TriggerContract.isBtEnabled(this);
-        if (!http && !bt) {
+        var enabled = TriggerContract.isEnabled(this);
+        if (!enabled) {
             tvStatus.setText("已停止");
             updateOverview();
             return;
         }
+        var remote = TriggerService.remoteStatus();
         var text = new StringBuilder();
-        if (http) {
-            text.append(TriggerService.isHttpRunning()
-                ? "HTTP 运行中 · " + TriggerContract.port(this)
-                : "HTTP 启动中或失败");
-        }
-        if (bt) {
-            if (text.length() > 0) {
-                text.append(" · ");
-            }
-            text.append("BLE ");
-            if (TriggerService.isBluetoothAdvertising()) {
-                text.append("广播中");
-            } else if (TriggerService.isBluetoothRunning()) {
-                text.append("已启动");
-            } else {
-                text.append("启动中或失败");
-            }
+        text.append("TCP ").append(remote.optInt("tcp_count", 0)).append("/4");
+        text.append(" · BLE ");
+        if (TriggerService.isBluetoothAdvertising()) {
+            text.append("广播中");
+        } else if (TriggerService.isBluetoothRunning()) {
+            text.append("已启动");
+        } else {
+            text.append("启动中/失败");
         }
         tvStatus.setText(text.toString());
+        renderRemoteDevices(remote);
         updateOverview();
+    }
+
+    /**
+     * 渲染多设备列表：TCP + BLE 已由手机按 uid 合并，一台设备只出现一行。
+     */
+    private void renderRemoteDevices(JSONObject remote) {
+        if (llRemoteDevices == null || tvRemoteDevicesEmpty == null) {
+            return;
+        }
+        var session = remote == null ? null : remote.optJSONObject("session");
+        var array = session == null ? null : session.optJSONArray("devices");
+        var count = array == null ? 0 : array.length();
+        var deviceCount = session == null ? 0 : session.optInt("device_count", count);
+
+        if (tvRemoteSummary != null) {
+            tvRemoteSummary.setVisibility(deviceCount == 0 ? View.GONE : View.VISIBLE);
+            var primaryName = session == null ? "" : session.optString("primary_name", "");
+            var primaryOnline = session != null && session.optBoolean("primary_online");
+            var summary = new StringBuilder();
+            if (deviceCount > 0) {
+                summary.append("主控：")
+                    .append(primaryName.isEmpty() ? "未指定" : primaryName)
+                    .append(primaryOnline ? "（在线）" : "（离线）")
+                    .append(" · 设备 ").append(deviceCount).append("/4");
+                if (session != null) {
+                    summary.append(" · TCP ").append(session.optInt("tcp_ready", 0))
+                        .append(" · BLE ").append(session.optInt("ble_ready", 0));
+                }
+            }
+            if (session != null && !primaryOnline
+                && session.optLong("primary_offline_ms", -1) >= 5 * 60_000L) {
+                summary.append("\n主控离线超过 5 分钟，保持只读，请手动切换");
+            }
+            tvRemoteSummary.setText(summary.toString());
+        }
+
+        tvRemoteDevicesEmpty.setVisibility(count == 0 ? View.VISIBLE : View.GONE);
+        llRemoteDevices.setVisibility(count == 0 ? View.GONE : View.VISIBLE);
+        if (llRemoteDevices.getChildCount() != count) {
+            llRemoteDevices.removeAllViews();
+            for (var i = 0; i < count; i++) {
+                llRemoteDevices.addView(LayoutInflater.from(this)
+                    .inflate(R.layout.item_remote_device, llRemoteDevices, false));
+            }
+        }
+        for (var i = 0; i < count; i++) {
+            var item = array.optJSONObject(i);
+            if (item != null) {
+                bindRemoteDevice(llRemoteDevices.getChildAt(i), item);
+            }
+        }
+    }
+
+    private void bindRemoteDevice(View row, JSONObject device) {
+        if (row == null || device == null) {
+            return;
+        }
+        var uid = device.optString("uid", "");
+        var name = device.optString("name", "");
+        var tail = device.optString("uid_tail", "");
+        var fw = device.optString("fw", "");
+        var boot = device.optLong("boot", 0);
+        var online = device.optBoolean("online", false);
+        var primary = device.optBoolean("primary", false);
+        var legacy = device.optBoolean("legacy", false);
+        var connectedSeconds = device.optLong("connected_ms", 0) / 1000L;
+
+        var tvName = (TextView) row.findViewById(R.id.tv_remote_device_name);
+        var tvRole = (TextView) row.findViewById(R.id.tv_remote_device_role);
+        var tvMeta = (TextView) row.findViewById(R.id.tv_remote_device_meta);
+        var tvLinks = (TextView) row.findViewById(R.id.tv_remote_device_links);
+        var tvHint = (TextView) row.findViewById(R.id.tv_remote_device_hint);
+        var btnPrimary = (Button) row.findViewById(R.id.btn_remote_set_primary);
+
+        tvName.setText((name.isEmpty() ? "未命名设备" : name)
+            + (online ? "" : "（离线）"));
+        tvRole.setText(primary ? "主控" : "只读");
+        tvRole.setBackgroundResource(primary
+            ? R.drawable.bg_pill_primary : R.drawable.bg_pill_neutral);
+        tvRole.setTextColor(getColor(primary ? R.color.primary : R.color.text_hint));
+
+        tvMeta.setText("uid …" + tail + " · " + (fw.isEmpty() ? "固件未知" : "固件 " + fw)
+            + " · boot " + boot + (legacy ? " · 旧固件" : ""));
+
+        var links = new StringBuilder();
+        var linkArray = device.optJSONArray("links");
+        var tcpCount = 0;
+        var bleCount = 0;
+        if (linkArray != null) {
+            for (var i = 0; i < linkArray.length(); i++) {
+                var link = linkArray.optJSONObject(i);
+                if (link == null) {
+                    continue;
+                }
+                var via = link.optString("via", "");
+                var ready = link.optBoolean("ready", false);
+                if (!ready) {
+                    continue;
+                }
+                if ("tcp".equals(via)) {
+                    tcpCount++;
+                } else {
+                    bleCount++;
+                }
+                if (links.length() > 0) {
+                    links.append(" · ");
+                }
+                links.append(via.toUpperCase()).append(" 在线");
+                var peer = link.optString("peer", "");
+                if (!peer.isEmpty()) {
+                    links.append(" ").append(peer);
+                }
+            }
+        }
+        if (links.length() == 0) {
+            links.append("无活动链路");
+        }
+        tvLinks.setText(links + " · 连接 " + duration(connectedSeconds));
+
+        if (primary) {
+            tvHint.setText(online ? "当前主控，可控制手机" : "主控离线，保持只读");
+            btnPrimary.setVisibility(View.GONE);
+        } else if (!online) {
+            tvHint.setText("已离线，仅保留记录");
+            btnPrimary.setVisibility(View.GONE);
+        } else {
+            tvHint.setText("只读；切换后此设备才能操作");
+            btnPrimary.setVisibility(View.VISIBLE);
+            btnPrimary.setText("设为主控");
+            btnPrimary.setOnClickListener(v -> {
+                var result = TriggerService.switchRemotePrimary(uid);
+                Toast.makeText(this,
+                    result.optBoolean("ok", false) ? "已切换到该主控"
+                        : result.optString("detail", "切换失败"),
+                    Toast.LENGTH_SHORT).show();
+                updateStatus();
+            });
+        }
     }
 
     /**
@@ -1144,18 +1171,18 @@ public class TriggerSettingsActivity extends Activity {
         if (tvOverviewState == null || tvOverviewService == null) {
             return;
         }
-        var http = TriggerContract.isEnabled(this);
-        var bt = TriggerContract.isBtEnabled(this);
-        var running = (http && TriggerService.isHttpRunning())
-            || (bt && (TriggerService.isBluetoothRunning()
-                || TriggerService.isBluetoothAdvertising()));
+        var enabled = TriggerContract.isEnabled(this);
+        var remote = TriggerService.remoteStatus();
+        var tcp = remote.optBoolean("tcp_connected");
+        var ble = TriggerService.isBluetoothRunning();
+        var running = enabled && (tcp || ble);
         if (serviceBusy) {
             tvOverviewState.setText("处理中");
             tvOverviewState.setTextColor(getColor(R.color.text_secondary));
         } else if (running) {
             tvOverviewState.setText("运行中");
             tvOverviewState.setTextColor(getColor(R.color.primary));
-        } else if (http || bt) {
+        } else if (enabled) {
             tvOverviewState.setText("正在启动");
             tvOverviewState.setTextColor(getColor(R.color.warning));
         } else {
@@ -1164,17 +1191,12 @@ public class TriggerSettingsActivity extends Activity {
         }
 
         var service = new StringBuilder();
-        if (http) {
-            service.append("HTTP :").append(TriggerContract.port(this));
-        }
-        if (bt) {
-            if (service.length() > 0) {
-                service.append(" · ");
-            }
-            service.append("BLE ")
+        if (enabled) {
+            service.append(tcp ? "遥控 TCP 已连接" : "遥控 TCP 等待");
+            service.append(" · BLE ")
                 .append(TriggerService.isBluetoothAdvertising() ? "广播中" : "已开启");
         }
-        tvOverviewService.setText(service.length() == 0 ? "HTTP 与 BLE 均未开启" : service);
+        tvOverviewService.setText(service.length() == 0 ? "遥控服务未开启" : service);
         tvOverviewDevice.setText(Build.MODEL + " · Android " + Build.VERSION.RELEASE);
         if (tvOverviewRoot != null) {
             tvOverviewRoot.setText(rootChecked
@@ -1194,15 +1216,11 @@ public class TriggerSettingsActivity extends Activity {
             btnServiceToggle.setText("处理中…");
             return;
         }
-        var active = TriggerContract.isEnabled(this) || TriggerContract.isBtEnabled(this);
+        var active = TriggerContract.isEnabled(this);
         btnServiceToggle.setText(active ? "停止服务" : "启动服务");
     }
 
     private void updateBtStatus() {
-        if (!TriggerContract.isBtEnabled(this)) {
-            tvBtStatus.setText("未启用");
-            return;
-        }
         var text = new StringBuilder();
         text.append("服务: ").append(TriggerService.isBluetoothRunning() ? "已启动" : "未启动");
         text.append(" · 广播: ").append(TriggerService.isBluetoothAdvertising() ? "是" : "否");
@@ -1313,52 +1331,12 @@ public class TriggerSettingsActivity extends Activity {
     }
 
     private void updateHint() {
-        var host = TriggerContract.bind(this);
-        if ("0.0.0.0".equals(host) || "::".equals(host)) {
-            host = "手机IP";
-        }
-        var port = etPort.getText().toString().trim();
-        if (port.isEmpty()) {
-            port = String.valueOf(TriggerContract.DEF_PORT);
-        }
-        var base = "http://" + host + ":" + port;
-        tvHint.setText("健康检查\n"
-            + "curl -H \"Authorization: Bearer <TOKEN>\" \\\n  " + base + "/v1/health\n\n"
-            + "按昵称查 wxid\n"
-            + "curl -X POST " + base + "/v1/resolve \\\n"
-            + "  -H \"Authorization: Bearer <TOKEN>\" \\\n"
-            + "  -H \"Content-Type: application/json\" \\\n"
-            + "  -d '{\"name\":\"张三\"}'\n\n"
-            + "好友列表\n"
-            + "curl -H \"Authorization: Bearer <TOKEN>\" \\\n  " + base
-            + "/v1/friends?limit=50\n\n"
-            + "发起通话\n"
-            + "curl -X POST " + base + "/v1/call \\\n"
-            + "  -H \"Authorization: Bearer <TOKEN>\" \\\n"
-            + "  -H \"Content-Type: application/json\" \\\n"
-            + "  -d '{\"name\":\"张三\",\"type\":\"video\"}'\n\n"
-            + "查询结果\n"
-            + "curl -H \"Authorization: Bearer <TOKEN>\" \\\n  " + base
-            + "/v1/result/{request_id}\n\n"
-            + "查询当前微信来电\n"
-            + "curl -H \"Authorization: Bearer <TOKEN>\" \\\n  " + base
-            + "/v1/incoming\n\n"
-            + "接听微信来电\n"
-            + "curl -X POST " + base + "/v1/answer \\\n"
-            + "  -H \"Authorization: Bearer <TOKEN>\" \\\n"
-            + "  -H \"Content-Type: application/json\" \\\n"
-            + "  -d '{\"call_id\":\"可选，来自 /v1/incoming\"}'\n\n"
-            + "结束微信通话（拒接 / 挂断）\n"
-            + "curl -X POST " + base + "/v1/end \\\n"
-            + "  -H \"Authorization: Bearer <TOKEN>\" \\\n"
-            + "  -H \"Content-Type: application/json\" \\\n"
-            + "  -d '{\"call_id\":\"可选\"}'\n\n"
-            + "蓝牙触发（BLE）\n"
-            + "Service: " + BtProtocol.SERVICE_UUID + "\n"
-            + "RX: " + BtProtocol.RX_UUID + "\n"
-            + "TX: " + BtProtocol.TX_UUID + "\n"
-            + "{\"token\":\"<TOKEN>\",\"action\":\"call\",\"name\":\"张三\",\"type\":\"video\"}\n"
-            + "{\"token\":\"<TOKEN>\",\"action\":\"end\"}\n\n"
+        tvHint.setText("本机不再提供 HTTP 8790 接口。\n\n"
+            + "遥控链路：设备 → 手机 TCP " + TriggerContract.REMOTE_PORT
+            + "（主）+ BLE（兜底）\n"
+            + "设备只发按键意图，手机是唯一状态源。\n\n"
+            + "设备网页用于配置 WiFi、绑定手机、OTA 与诊断；"
+            + "网页上的「测试呼叫」仍可用。\n\n"
             + "注意：手机必须已解锁（或仅滑动锁），微信必须已登录。\n"
             + "SUCCESS 表示本机已触发通话界面，不代表对方已接听。");
     }
@@ -1409,18 +1387,22 @@ public class TriggerSettingsActivity extends Activity {
         var battery = KeepAliveHelper.isIgnoringBatteryOptimizations(this);
         batteryWhitelisted = battery;
         try {
-            var state = TriggerApi.state(this);
+            var state = TriggerApi.health(this);
             var voip = state.optJSONObject("voip");
             var root = state.optBoolean("root");
             rootChecked = true;
             rootAvailable = root;
             var wechat = state.optBoolean("wechat_installed");
+            var tcp = state.optBoolean("tcp_connected");
+            var remote = state.optJSONObject("remote");
+            var ble = remote != null && remote.optJSONObject("ble") != null
+                && remote.optJSONObject("ble").optBoolean("running");
             var sb = new StringBuilder();
             sb.append("版本      ").append(BuildConfig.VERSION_NAME)
                 .append(" (").append(BuildConfig.VERSION_CODE).append(")\n");
             sb.append("服务      ").append(state.optBoolean("enabled") ? "开" : "关")
-                .append("  HTTP ").append(state.optBoolean("http_running") ? "运行" : "停止")
-                .append("  BLE ").append(state.optBoolean("bt_running") ? "运行" : "停止")
+                .append("  TCP ").append(tcp ? "已连接" : "等待")
+                .append("  BLE ").append(ble ? "运行" : "停止")
                 .append("\n");
             sb.append("Root      ").append(root ? "可用" : "不可用")
                 .append("  微信 ").append(wechat ? "已安装" : "未安装")
@@ -1430,8 +1412,8 @@ public class TriggerSettingsActivity extends Activity {
                 : new java.text.SimpleDateFormat("MM-dd HH:mm:ss",
                     java.util.Locale.getDefault()).format(new java.util.Date(hookAt));
             sb.append("Hook      ").append(hookText).append("\n");
-            sb.append("命令      epoch=").append(state.optLong("command_epoch", 0L))
-                .append(" id=").append(state.optString("command_id", "")).append("\n");
+            sb.append("命令      epoch=").append(VoipStore.commandEpoch(this))
+                .append(" id=").append(VoipStore.lastCommandId(this)).append("\n");
             if (voip == null) {
                 sb.append("通话      无\n");
             } else {
@@ -1443,8 +1425,8 @@ public class TriggerSettingsActivity extends Activity {
                 sb.append("surface   ").append(voip.optString("surface", "")).append("\n");
                 sb.append("detail    ").append(voip.optString("detail", "")).append("\n");
             }
-            sb.append("接口      GET /v1/state  /v1/health\n");
-            sb.append("          POST /v1/answer  /v1/end\n");
+            sb.append("链路      TCP ").append(TriggerContract.REMOTE_PORT)
+                .append("  BLE 常驻\n");
             sb.append("Token     ").append(mask(TriggerContract.token(this))).append("\n");
             tvDiag.setText(sb.toString());
 
@@ -1458,8 +1440,7 @@ public class TriggerSettingsActivity extends Activity {
             summary.append("微信 ").append(wechat ? "已安装" : "未安装")
                 .append(" · Hook ").append(hookText).append("\n");
             summary.append("服务 ").append(
-                state.optBoolean("http_running") || state.optBoolean("bt_running")
-                    ? "运行中" : "已停止")
+                state.optBoolean("service_running") ? "运行中" : "已停止")
                 .append(" · ").append(tvStatus.getText());
             tvDiagSummary.setText(summary.toString());
         } catch (Throwable e) {
@@ -1522,11 +1503,16 @@ public class TriggerSettingsActivity extends Activity {
             ? new SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
                 .format(new Date(updated))
             : "";
+        var soundOn = TriggerContract.voipSound(this);
+        var speakerOn = TriggerContract.voipSpeaker(this);
         tvVoipStatus.setText(String.format(Locale.ROOT,
-            "最近来电：%s（%s）\n状态：%s  %s\n播报：%s  声音总开关：%s",
+            "最近来电：%s（%s）\n状态：%s  %s\n播报：%s  声音总开关：%s\n发起前播报：%s\n接通扬声器：%s",
             name, video ? "视频" : "语音", stateText, time,
             TriggerContract.voipAnnounce(this) ? "已开启" : "已关闭",
-            TriggerContract.voipSound(this) ? "已开启（最大）" : "已关闭（静音）"));
+            soundOn ? "已开启（最大）" : "已关闭（静音）",
+            TriggerContract.outgoingAnnounceBeforeCall(this) ? "已开启（播完再拨）" : "已关闭（直接拨出）",
+            soundOn && speakerOn ? "已开启（接通后最大）"
+                : !speakerOn ? "已关闭" : "已关闭（声音总开关关闭）"));
     }
 
     private void renderUpdateState() {

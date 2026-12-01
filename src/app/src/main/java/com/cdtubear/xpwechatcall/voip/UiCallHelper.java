@@ -41,9 +41,10 @@ public class UiCallHelper {
 
     /** 待发起的通话 */
     private static volatile String sWxid;
+    private static volatile String sNickname;
     private static volatile boolean sVideo;
 
-    /** 外部触发的请求标识，桌面快捷方式/控件为空 */
+    /** 调用方请求标识；桌面快捷方式/控件可为空 */
     private static volatile String sRequestId;
     /** 本次流程是否已结束，用于超时看门狗 */
     private static volatile boolean sFinished = true;
@@ -60,10 +61,12 @@ public class UiCallHelper {
     /**
      * 打开好友聊天页并发起通话
      *
-     * @param requestId 外部触发的请求标识，可为 null
+     * @param requestId 调用方请求标识，可为 null
      */
-    public static void startCall(Activity activity, String wxid, boolean video, String requestId) {
+    public static void startCall(Activity activity, String wxid, boolean video,
+                                 String requestId, String nickname) {
         sWxid = wxid;
+        sNickname = nickname == null ? "" : nickname.trim();
         sVideo = video;
         sRequestId = requestId;
         sStep = 0;
@@ -153,12 +156,18 @@ public class UiCallHelper {
             if (option != null) {
                 // 标记为模块去电，避免随后打开的 VideoActivity 被当成来电播报
                 IncomingCallUi.noteOutgoing();
-                click(option);
+                if (!click(option)) {
+                    // 点击没有真正派发成功，继续按原逻辑重试，不能误播“正在发起”。
+                    sRetry++;
+                    postDelayed(() -> nextStep(activity, step), 400);
+                    return;
+                }
                 log("step2: clicked " + label);
                 sStep = -1;
                 sFinished = true;
                 report(activity, TriggerContract.S_SUCCESS, null, null);
                 sWxid = null;
+                sNickname = "";
                 return;
             }
         }
@@ -171,14 +180,14 @@ public class UiCallHelper {
     /**
      * 点击元素：依次尝试自身、可点击祖先、列表条目
      */
-    private static void click(View target) {
+    private static boolean click(View target) {
         try {
             if (target.isClickable() && target.performClick()) {
-                return;
+                return true;
             }
             for (var current = target; current != null; ) {
                 if (current.isClickable() && current.performClick()) {
-                    return;
+                    return true;
                 }
                 var parent = current.getParent();
                 current = parent instanceof View ? (View) parent : null;
@@ -190,12 +199,13 @@ public class UiCallHelper {
                     var index = ((ViewGroup) adapterView).indexOfChild(child);
                     var adapter = ((AdapterView<?>) adapterView).getAdapter();
                     var id = adapter == null ? index : adapter.getItemId(index);
-                    ((AdapterView<?>) adapterView).performItemClick(child, index, id);
+                    return ((AdapterView<?>) adapterView).performItemClick(child, index, id);
                 }
             }
         } catch (Throwable e) {
             log("click failed: " + e);
         }
+        return false;
     }
 
     /**

@@ -3,13 +3,14 @@ package com.zgcwkj.comm;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.Bundle;
 import android.util.Base64;
 
 import java.security.SecureRandom;
 import java.util.Locale;
 
 /**
- * 外部触发接口的共享契约
+ * 遥控链路共享契约
  *
  * 模块 App 进程与微信进程（Hook）都需要用到方法名、状态和配置键，
  * 因此放在 comm 包中，避免两边各写一份常量。
@@ -19,19 +20,12 @@ public final class TriggerContract {
     /** ContentProvider 授权标识，与 AndroidManifest 保持一致 */
     public static final String AUTHORITY = "com.cdtubear.xpwechatcall.trigger";
     public static final Uri CONTENT_URI = Uri.parse("content://" + AUTHORITY);
+    /** 命令变更通知 URI：微信进程用 ContentObserver 立即领取新命令 */
+    public static final Uri VOIP_URI = CONTENT_URI.buildUpon().appendPath("voip").build();
 
-    /** 对外方法名 */
-    public static final String METHOD_RESOLVE = "resolve_friend";
-    public static final String METHOD_FRIENDS = "list_friends";
-    public static final String METHOD_START = "start_call";
-    public static final String METHOD_QUERY = "query_result";
-    public static final String METHOD_HEALTH = "health";
-    public static final String METHOD_STATE = "state";
-
-    /** 来电接听接口 */
-    public static final String METHOD_ANSWER = "answer_call";
-    public static final String METHOD_INCOMING = "incoming_call";
-    public static final String METHOD_END = "end_call";
+    /** 遥控链路日志标签与端口 */
+    public static final String TAG_REMOTE = "XpRemote";
+    public static final int REMOTE_PORT = 8791;
 
     /** 微信进程内部回传结果的方法名 */
     public static final String METHOD_REPORT = "report_result";
@@ -43,13 +37,23 @@ public final class TriggerContract {
     public static final String METHOD_VOIP_ACK = "ack_voip_command";
     /** 微信进程上报当前界面形态：full / banner / mini */
     public static final String METHOD_VOIP_SURFACE = "report_voip_surface";
+    /** 微信进程轮询“取消未接通的去电”命令 */
+    public static final String METHOD_VOIP_OUTGOING_POLL = "poll_outgoing_cancel";
+    /** 微信进程上报去电状态：DIALING / ANSWERED / ENDED / CANCELLED */
+    public static final String METHOD_VOIP_OUTGOING_STATE = "report_outgoing_state";
+    /** 微信进程读取模块开关：voice announce / sound / speaker */
+    public static final String METHOD_VOIP_CONFIG = "get_voip_config";
+    /** 旧版点击后播报接口；1.3.18 起发起链路不再调用，仅保留兼容 */
+    public static final String METHOD_VOIP_ANNOUNCE_OUTGOING = "announce_voip_outgoing";
+    /** 微信进程通知模块：来电已消失，立即停止播报（不等终态上报） */
+    public static final String METHOD_VOIP_STOP_ANNOUNCE = "stop_voip_announce";
+    /** 模块 App 向微信主进程广播：取消尚未接通的去电 */
+    public static final String ACTION_OUTGOING_CANCEL =
+        "com.cdtubear.xpwechatcall.action.OUTGOING_CANCEL";
+    /** 模块包名，用于区分微信进程与模块 App 进程 */
+    public static final String MODULE_PACKAGE = "com.cdtubear.xpwechatcall";
 
-    /** Provider 参数：调用方 Token 与 JSON 内容 */
-    public static final String EXTRA_AUTH = "auth";
-    public static final String EXTRA_JSON = "json";
-    public static final String RESULT_KEY = "result";
-
-    /** 透传给微信进程的请求标识 */
+    /** 微信进程回传结果时使用的请求标识 */
     public static final String EXTRA_REQUEST_ID = "xp_request_id";
 
     /** 通话类型 */
@@ -105,38 +109,33 @@ public final class TriggerContract {
     /** 配置存储 */
     private static final String PREFS = "trigger_config";
     public static final String K_ENABLED = "enabled";
-    public static final String K_BIND = "bind";
-    public static final String K_PORT = "port";
     public static final String K_TOKEN = "token";
     public static final String K_AUTO_UNLOCK = "auto_unlock";
-    public static final String K_RATE_LIMIT = "rate_limit";
-    private static final String K_RATE_LIMIT_MIGRATED = "rate_limit_60_migrated";
-    public static final String K_TIMEOUT = "timeout_sec";
-    public static final String K_CALLBACK_HOSTS = "callback_hosts";
-    public static final String K_ALLOWED_PACKAGES = "allowed_packages";
-    /** 可选 IP/CIDR 白名单，逗号或换行分隔；留空表示不限制来源 */
-    public static final String K_ALLOWED_IPS = "allowed_ips";
     public static final String K_LAST_HOOK_REPORT = "last_hook_report";
+    /** 多设备主控：持久化主控设备 uid，重启后仍由同一台设备控制 */
+    public static final String K_REMOTE_PRIMARY_UID = "remote_primary_uid";
+    /** 主控显示名缓存，主控离线时列表仍可读 */
+    public static final String K_REMOTE_PRIMARY_NAME = "remote_primary_name";
 
     /** 微信来电播报 */
     public static final String K_VOIP_ANNOUNCE = "voip_announce";
     /** 微信来电播报声音：关闭后仍发通知，但不播报、不响提示音 */
     public static final String K_VOIP_SOUND = "voip_sound";
+    /** 接通后自动切扬声器：仅在声音总开关打开时生效 */
+    public static final String K_VOIP_SPEAKER = "voip_speaker";
+    /** 发起通话前完整播报：开启后播完才真正拨出，关闭后直接拨出 */
+    public static final String K_OUTGOING_ANNOUNCE_BEFORE = "outgoing_announce_before";
 
-    /** 蓝牙触发配置 */
-    public static final String K_BT_ENABLED = "bt_enabled";
+    /** 兼容升级前的蓝牙开关；新设计里 BLE 与遥控服务同开关，只用于迁移 */
+    private static final String K_BT_ENABLED_LEGACY = "bt_enabled";
 
-    /** 默认值：默认关闭，开启后监听所有网卡，必须携带 Token */
+    /** 默认值：默认关闭，开启后启动 TCP 遥控与 BLE 常驻 */
     public static final boolean DEF_ENABLED = false;
-    public static final String DEF_BIND = "0.0.0.0";
-    public static final int DEF_PORT = 8790;
     public static final boolean DEF_AUTO_UNLOCK = true;
-    // 60 次/分钟：正常接听流程只消耗 3～5 次，给多页面、重试和短时突发留足余量
-    public static final int DEF_RATE_LIMIT = 60;
-    public static final int DEF_TIMEOUT = 30;
-    public static final boolean DEF_BT_ENABLED = false;
     public static final boolean DEF_VOIP_ANNOUNCE = true;
     public static final boolean DEF_VOIP_SOUND = true;
+    public static final boolean DEF_VOIP_SPEAKER = true;
+    public static final boolean DEF_OUTGOING_ANNOUNCE_BEFORE = true;
 
     private TriggerContract() {
     }
@@ -145,23 +144,47 @@ public final class TriggerContract {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    /**
+     * 微信进程读不到模块的 trigger_config，必须走 Provider 取开关。
+     * 模块 App 进程仍直接读自己的 SharedPreferences。
+     */
+    private static Bundle voipConfig(Context context) {
+        if (context == null || MODULE_PACKAGE.equals(context.getPackageName())) {
+            return null;
+        }
+        try {
+            return context.getContentResolver().call(CONTENT_URI,
+                METHOD_VOIP_CONFIG, null, null);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean configBoolean(Bundle config, String key, boolean fallback) {
+        if (config != null && config.containsKey(key)) {
+            return config.getBoolean(key, fallback);
+        }
+        return fallback;
+    }
+
     public static boolean isEnabled(Context context) {
-        return prefs(context).getBoolean(K_ENABLED, DEF_ENABLED);
+        var prefs = prefs(context);
+        // 旧版本只有 BLE 开关的用户，升级后自动迁移到统一的遥控开关。
+        if (!prefs.contains(K_ENABLED) && prefs.getBoolean(K_BT_ENABLED_LEGACY, false)) {
+            prefs.edit().putBoolean(K_ENABLED, true).apply();
+        }
+        return prefs.getBoolean(K_ENABLED, DEF_ENABLED);
     }
 
     public static void setEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(K_ENABLED, enabled).commit();
     }
 
-    public static boolean isBtEnabled(Context context) {
-        return prefs(context).getBoolean(K_BT_ENABLED, DEF_BT_ENABLED);
-    }
-
-    public static void setBtEnabled(Context context, boolean enabled) {
-        prefs(context).edit().putBoolean(K_BT_ENABLED, enabled).commit();
-    }
-
     public static boolean voipAnnounce(Context context) {
+        var config = voipConfig(context);
+        if (config != null) {
+            return configBoolean(config, "announce", DEF_VOIP_ANNOUNCE);
+        }
         return prefs(context).getBoolean(K_VOIP_ANNOUNCE, DEF_VOIP_ANNOUNCE);
     }
 
@@ -170,6 +193,10 @@ public final class TriggerContract {
     }
 
     public static boolean voipSound(Context context) {
+        var config = voipConfig(context);
+        if (config != null) {
+            return configBoolean(config, "sound", DEF_VOIP_SOUND);
+        }
         return prefs(context).getBoolean(K_VOIP_SOUND, DEF_VOIP_SOUND);
     }
 
@@ -177,60 +204,33 @@ public final class TriggerContract {
         prefs(context).edit().putBoolean(K_VOIP_SOUND, enabled).commit();
     }
 
-    public static String bind(Context context) {
-        var value = prefs(context).getString(K_BIND, DEF_BIND);
-        return value == null || value.trim().isEmpty() ? DEF_BIND : value.trim();
+    public static boolean voipSpeaker(Context context) {
+        var config = voipConfig(context);
+        if (config != null) {
+            return configBoolean(config, "speaker", DEF_VOIP_SPEAKER);
+        }
+        return prefs(context).getBoolean(K_VOIP_SPEAKER, DEF_VOIP_SPEAKER);
     }
 
-    public static int port(Context context) {
-        return prefs(context).getInt(K_PORT, DEF_PORT);
+    public static void setVoipSpeaker(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(K_VOIP_SPEAKER, enabled).commit();
+    }
+
+    public static boolean outgoingAnnounceBeforeCall(Context context) {
+        return prefs(context).getBoolean(K_OUTGOING_ANNOUNCE_BEFORE,
+            DEF_OUTGOING_ANNOUNCE_BEFORE);
+    }
+
+    public static void setOutgoingAnnounceBeforeCall(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(K_OUTGOING_ANNOUNCE_BEFORE, enabled).commit();
     }
 
     public static boolean autoUnlock(Context context) {
         return prefs(context).getBoolean(K_AUTO_UNLOCK, DEF_AUTO_UNLOCK);
     }
 
-    public static int rateLimit(Context context) {
-        var prefs = prefs(context);
-        var current = prefs.getInt(K_RATE_LIMIT, DEF_RATE_LIMIT);
-
-        // 旧版本默认值是 10，1.2.3 提升到 30；升级安装后 SharedPreferences
-        // 仍会保留旧值。仅迁移一次，把旧默认值抬到 60，不覆盖用户明确设置的其他值。
-        if (!prefs.getBoolean(K_RATE_LIMIT_MIGRATED, false)) {
-            if (current == 10 || current == 30) current = DEF_RATE_LIMIT;
-            prefs.edit()
-                .putInt(K_RATE_LIMIT, current)
-                .putBoolean(K_RATE_LIMIT_MIGRATED, true)
-                .apply();
-        }
-
-        return current;
-    }
-
-    public static int timeoutSec(Context context) {
-        var value = prefs(context).getInt(K_TIMEOUT, DEF_TIMEOUT);
-        return value <= 0 ? DEF_TIMEOUT : value;
-    }
-
-    public static String callbackHosts(Context context) {
-        var value = prefs(context).getString(K_CALLBACK_HOSTS, "");
-        return value == null ? "" : value.trim();
-    }
-
-    public static String allowedPackages(Context context) {
-        var value = prefs(context).getString(K_ALLOWED_PACKAGES, "");
-        return value == null ? "" : value.trim();
-    }
-
-    /** 可选 IP/CIDR 白名单，空字符串表示允许所有来源（仍需 Token） */
-    public static String allowedIps(Context context) {
-        var value = prefs(context).getString(K_ALLOWED_IPS, "");
-        return value == null ? "" : value.trim();
-    }
-
-    public static void setAllowedIps(Context context, String value) {
-        prefs(context).edit().putString(K_ALLOWED_IPS, value == null ? "" : value.trim())
-            .commit();
+    public static void setAutoUnlock(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(K_AUTO_UNLOCK, enabled).commit();
     }
 
     public static long lastHookReport(Context context) {
@@ -239,6 +239,24 @@ public final class TriggerContract {
 
     public static void setLastHookReport(Context context, long time) {
         prefs(context).edit().putLong(K_LAST_HOOK_REPORT, time).apply();
+    }
+
+    /** 当前主控设备 uid；空表示还没有设备完成首次 hello */
+    public static String remotePrimaryUid(Context context) {
+        var value = prefs(context).getString(K_REMOTE_PRIMARY_UID, "");
+        return value == null ? "" : value;
+    }
+
+    public static String remotePrimaryName(Context context) {
+        var value = prefs(context).getString(K_REMOTE_PRIMARY_NAME, "");
+        return value == null ? "" : value;
+    }
+
+    public static void setRemotePrimary(Context context, String uid, String name) {
+        prefs(context).edit()
+            .putString(K_REMOTE_PRIMARY_UID, uid == null ? "" : uid)
+            .putString(K_REMOTE_PRIMARY_NAME, name == null ? "" : name)
+            .commit();
     }
 
     /**

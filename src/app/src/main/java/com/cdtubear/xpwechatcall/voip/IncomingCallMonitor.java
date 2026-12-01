@@ -1,6 +1,9 @@
 package com.cdtubear.xpwechatcall.voip;
 
 import android.app.Activity;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -42,6 +45,18 @@ public final class IncomingCallMonitor {
     /** 响铃最长等待时间，超过后按未接处理 */
     private static final long RING_MAX_MS = 75_000L;
 
+    /**
+     * 通知消失后的确认延迟。
+     *
+     * 微信在「锁屏通知」切到「全屏通话页」、以及接听后把响铃通知替换成
+     * 「通话中」提醒时，都会先撤掉响铃通知。这个瞬间不能直接判定通话结束，
+     * 否则会出现“接口已入队、还没被领取，状态先变成 MISSED/ENDED”的竞态。
+     */
+    private static final long CALL_GONE_GRACE_MS = 2_800L;
+
+    /** 每次新的通话事件都会推进这个 token，用来取消过期的“通知消失”判定 */
+    private static volatile long sCallGoneToken;
+
     /** 轮询接听命令的间隔 */
     private static final long POLL_MS = 700L;
 
@@ -66,6 +81,18 @@ public final class IncomingCallMonitor {
     private static volatile boolean sCallAlive;
     /** 这一通是否已经真正接听，挂断时据此上报 ENDED 而不是 MISSED */
     private static volatile boolean sAnswered;
+    /** 当前是否仍处于响铃/等待接听阶段；语音来电振铃时微信也可能切到通话音频模式 */
+    private static volatile boolean sRinging;
+    /** 接听时间：悬浮窗没有通知消失事件，用“已接听却在响铃”判定上一通残留 */
+    private static volatile long sAnsweredAt;
+
+    /** 扬声器强开令牌：通话结束后递增，取消尚未执行的补设任务 */
+    private static volatile int sSpeakerBoostToken;
+    /** 接听确认去重，避免音频模式 / 通话页 / 接听回执多次重复排补设 */
+    private static volatile long sSpeakerBoostAt;
+    /** 同一通电话只强开一次，防止通话页轮询反复把用户手动切回的听筒改回扬声器 */
+    private static volatile boolean sSpeakerBoostDone;
+    private static final long[] SPEAKER_BOOST_DELAYS_MS = {0L, 400L, 900L, 1600L, 2600L, 4000L};
 
     private IncomingCallMonitor() {
     }
@@ -81,6 +108,11 @@ public final class IncomingCallMonitor {
     /** 这一通是否已经真正接通（音频模式已切到通话） */
     public static boolean isAnswered() {
         return sAnswered;
+    }
+
+    /** 当前是否仍在响铃/等待接听 */
+    public static boolean isRinging() {
+        return sRinging;
     }
 
     /** 当前是否有一通已识别的来电（用于判断音频模式变化是不是接听） */
@@ -188,7 +220,22 @@ public final class IncomingCallMonitor {
         if (clean.isEmpty()) {
             clean = "微信通话";
         }
+        sCallGoneToken++;
+        if (ringing) {
+            stopSpeakerBoost();
+        }
         var now = System.currentTimeMillis();
+        // 悬浮窗没有“通知消失”事件，上一通挂断后 sAnswered 可能一直残留。
+        // 已在通话中超过 2 秒却又看到“邀请/等待接听”，只能是下一通来电；
+        // 这里必须先清掉旧会话，否则新来电会被当成“仍然接通”上报旧 call_id 的 ANSWERED。
+        if (ringing && sAnswered && now - sAnsweredAt > 2_000L) {
+            LogHelp.i(TAG, "voip overlay ringing after stale answered, reset old id="
+                + sNativeCallId + " name=" + sNativeName);
+            sAnswered = false;
+            sNativeCallId = "";
+            sNativeStartedAt = 0;
+            sCallAlive = false;
+        }
         // 这里运行在微信进程，不能读模块 App 的 VoipStore；call_id 只由本进程的
         // 会话状态决定。上一通结束时 noteCallGone() 已清空 ID，不会误复用。
         var sameCall = !sNativeCallId.isEmpty() && now - sNativeAt < 45_000L;
@@ -203,6 +250,7 @@ public final class IncomingCallMonitor {
         sNativeVideo = video;
         sNativeAt = now;
         sCallAlive = true;
+        sRinging = ringing;
         if (ringing) {
             // 悬浮横幅/小窗没有 Activity.onResume，必须在这里拉起命令轮询，
             // 否则接口虽然入队，但微信进程里没人执行 answer/end。
@@ -231,6 +279,7 @@ public final class IncomingCallMonitor {
         } else {
             VoipReporter.reportState(context, sNativeCallId,
                 TriggerContract.VS_ANSWERED, "overlay call connected");
+            noteAnswerConfirmed(context);
         }
     }
 
@@ -243,10 +292,92 @@ public final class IncomingCallMonitor {
         if (context == null || id.isEmpty()) {
             return;
         }
+        if (sRinging) {
+            // 语音来电振铃时微信也会把音频切到 MODE_IN_COMMUNICATION，
+            // 不能据此判定已接听，否则 C 会被误当成“已经接通”而跳过点击。
+            LogHelp.i(TAG, "voip ignore audio answered while ringing id=" + id);
+            return;
+        }
         LogHelp.i(TAG, "voip answered by audio mode id=" + id);
+        sCallGoneToken++;
         sAnswered = true;
+        sAnsweredAt = System.currentTimeMillis();
+        sCallAlive = true;
         VoipReporter.reportState(context, id,
             TriggerContract.VS_ANSWERED, "audio mode in call");
+        noteAnswerConfirmed(context);
+    }
+
+    /**
+     * 接听确认（音频模式 / 通话页 / 遥控接听回执）统一入口。
+     *
+     * 微信语音通话接通时会主动 setSpeakerphoneOn(false) 走听筒；这里在微信进程内
+     * 连续补设几次，抵消微信接通瞬间的路由切换。只有声音总开关和“接通扬声器”
+     * 都开启时才执行，声音总开关关闭时保持微信默认听筒。
+     */
+    public static void noteAnswerConfirmed(android.content.Context context) {
+        if (context == null) {
+            return;
+        }
+        if (sSpeakerBoostDone) {
+            return;
+        }
+        sSpeakerBoostDone = true;
+        var now = System.currentTimeMillis();
+        if (now - sSpeakerBoostAt < 1_500L) {
+            return;
+        }
+        sSpeakerBoostAt = now;
+        if (!TriggerContract.voipSound(context) || !TriggerContract.voipSpeaker(context)) {
+            LogHelp.i(TAG, "voip speaker skipped sound=" + TriggerContract.voipSound(context)
+                + " speaker=" + TriggerContract.voipSpeaker(context));
+            return;
+        }
+        var app = context.getApplicationContext();
+        var audio = (AudioManager) app.getSystemService(android.content.Context.AUDIO_SERVICE);
+        if (audio == null) {
+            return;
+        }
+        var token = ++sSpeakerBoostToken;
+        LogHelp.i(TAG, "voip speaker boost schedule token=" + token);
+        for (var delay : SPEAKER_BOOST_DELAYS_MS) {
+            MAIN.postDelayed(() -> applySpeakerBoost(audio, token), delay);
+        }
+    }
+
+    private static void applySpeakerBoost(AudioManager audio, int token) {
+        if (token != sSpeakerBoostToken) {
+            return;
+        }
+        var voiceMax = -1;
+        try {
+            voiceMax = audio.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
+            audio.setStreamVolume(AudioManager.STREAM_VOICE_CALL, voiceMax, 0);
+        } catch (Throwable e) {
+            LogHelp.i(TAG, "voip voice volume failed token=" + token + " err=" + e);
+        }
+        try {
+            audio.setSpeakerphoneOn(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                for (var device : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                    if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                        audio.setCommunicationDevice(device);
+                        break;
+                    }
+                }
+            }
+            LogHelp.i(TAG, "voip speaker boost applied token=" + token
+                + " voiceMax=" + voiceMax + " speaker=" + audio.isSpeakerphoneOn());
+        } catch (Throwable e) {
+            LogHelp.i(TAG, "voip speaker route failed token=" + token + " err=" + e);
+        }
+    }
+
+    /** 通话结束时停止后续补设，避免下一通电话还在响铃就被改路由 */
+    private static void stopSpeakerBoost() {
+        sSpeakerBoostToken++;
+        sSpeakerBoostAt = 0;
+        sSpeakerBoostDone = false;
     }
 
     /**
@@ -256,14 +387,70 @@ public final class IncomingCallMonitor {
     public static void noteCallGone(android.content.Context context) {
         var hadCall = sNativeAt > 0 || !sNativeCallId.isEmpty();
         var answered = sAnswered;
-        sCallAlive = false;
-        sAnswered = false;
         var notifId = sNativeCallId;
+        var token = ++sCallGoneToken;
+        // 先标记“可能结束”，但不要立刻清 call_id / 上报终态；给全屏页或
+        // 「通话中」通知留出接管时间。真正的清理在延迟回调里做。
+        sCallAlive = false;
+        // 通知消失后先快速检查一次：界面已显示“已取消/已结束”或完全没有通话页时，
+        // 立即让 App 进程停掉 TTS，不能等 2.8 秒宽限期结束。
+        MAIN.postDelayed(() -> stopAnnouncementSoon(token, context), 400L);
+        MAIN.postDelayed(() -> finishCallGone(context, token, hadCall, answered, notifId),
+            CALL_GONE_GRACE_MS);
+    }
+
+    /** 通知刚消失时快速停播；通话页/音频仍在时保留播报，交给宽限期判定 */
+    private static void stopAnnouncementSoon(long token, android.content.Context context) {
+        if (token != sCallGoneToken) {
+            return;
+        }
+        var app = context != null ? context : AndroidAppHelper.currentApplication();
+        if (VoipHook.hasLiveCallUi() || (app != null && isAudioInCall(app))) {
+            return;
+        }
+        LogHelp.i(TAG, "voip notification gone, stop announcing now");
+        VoipReporter.stopAnnouncement(app);
+    }
+
+    private static void finishCallGone(android.content.Context context, long token,
+                                       boolean hadCall, boolean answered, String notifId) {
+        if (token != sCallGoneToken) {
+            // 延迟期间来了新的通知 / 来电 / 接听事件，这次“通知消失”已经过期
+            return;
+        }
+        var app = context != null ? context : AndroidAppHelper.currentApplication();
+        if (VoipHook.hasLiveCallUi() || (app != null && isAudioInCall(app))) {
+            // 通知被撤掉但通话页还在，或音频已经进入通话模式：通话并没有结束。
+            sCallAlive = true;
+            var id = sNativeCallId;
+            if (app != null && !id.isEmpty()) {
+                if (sAnswered || isAudioInCall(app)) {
+                    if (!sAnswered) {
+                        sAnsweredAt = System.currentTimeMillis();
+                    }
+                    sAnswered = true;
+                    VoipReporter.reportState(app, id,
+                        TriggerContract.VS_ANSWERED, "call still connected");
+                } else {
+                    // 锁屏通知刚切到全屏来电页，仍是响铃状态，重新续命
+                    VoipReporter.reportIncoming(app, id, sNativeName, sNativeVideo,
+                        sNativeStartedAt > 0 ? sNativeStartedAt : System.currentTimeMillis());
+                    VoipHook.ensureAnswerWatch();
+                }
+            }
+            LogHelp.i(TAG, "voip notification gone but call still alive id=" + id);
+            return;
+        }
+        sAnswered = false;
+        sRinging = false;
+        stopSpeakerBoost();
         sNativeCallId = "";
         sNativeAt = 0;
         sNativeStartedAt = 0;
         sSurface = "";
         sNativeUsed = true;
+        // 宽限期结束仍没有通话页/音频，确保 TTS 已停，避免对方取消后继续播。
+        VoipReporter.stopAnnouncement(app);
         synchronized (SESSIONS) {
             for (var session : SESSIONS.values()) {
                 if (session.done || session.destroyed) {
@@ -272,22 +459,23 @@ public final class IncomingCallMonitor {
                 session.done = true;
                 hadCall = true;
                 answered = answered || session.accepted;
-                if (context != null) {
-                    VoipReporter.reportState(context, session.id,
+                if (app != null) {
+                    VoipReporter.reportState(app, session.id,
                         answered ? TriggerContract.VS_ENDED
                             : TriggerContract.VS_MISSED,
                         "call notification cancelled");
                 }
             }
         }
-        if (context != null && !notifId.isEmpty()) {
-            VoipReporter.reportState(context, notifId,
+        if (app != null && !notifId.isEmpty()) {
+            VoipReporter.reportState(app, notifId,
                 answered ? TriggerContract.VS_ENDED : TriggerContract.VS_MISSED,
                 "call notification cancelled");
         }
         if (hadCall) {
             LogHelp.i(TAG, "voip notification gone, stop announcing");
         }
+        VoipHook.clearCallActions();
     }
 
     /**
@@ -345,17 +533,17 @@ public final class IncomingCallMonitor {
                                                 String name, boolean video) {
         var now = System.currentTimeMillis();
         var cleanName = name == null ? "" : name.trim();
-        if (sAnswered && !sNativeCallId.isEmpty()) {
-            // 接听后通知内容会从“邀请你通话”变成“通话中”，但 call_id 不变；
-            // 这里必须保持 ANSWERED，否则 /v1/end 会误判为没有接通
-            sNativeAt = now;
-            sNativeVideo = video;
-            if (context != null) {
-                VoipReporter.reportState(context, sNativeCallId,
-                    TriggerContract.VS_ANSWERED, "call still connected");
-            }
-            return;
+        sCallGoneToken++;
+        sCallAlive = true;
+        // 能走到这里的通知是“邀请你通话”，不是“通话中”的周期刷新。
+        // 上一通若还残留 sAnswered=true（通话页未及时销毁），不能把新来电
+        // 当成“仍然接通”，否则新响铃会被直接丢成旧 call_id 的 ANSWERED。
+        if (sAnswered) {
+            sAnswered = false;
+            sNativeCallId = "";
+            sNativeStartedAt = now;
         }
+        sNativeAt = now;
         // 响铃期间微信会反复发提醒通知：沿用同一个 call_id，只续命不重复播报
         if (!sNativeCallId.isEmpty() && now - sNativeAt < 45_000L
             && sNativeName.equals(cleanName)) {
@@ -387,6 +575,9 @@ public final class IncomingCallMonitor {
      * VoipMgr.startVoip 的来电回调：userName / isVideoCall 来自微信原生参数
      */
     public static void noteNativeIncoming(String name, boolean video) {
+        stopSpeakerBoost();
+        sCallGoneToken++;
+        sCallAlive = true;
         sNativeName = name == null ? "" : name.trim();
         sNativeVideo = video;
         sNativeAt = System.currentTimeMillis();
@@ -490,6 +681,7 @@ public final class IncomingCallMonitor {
                 sNativeCallId = "";
                 sNativeAt = 0;
             }
+            VoipReporter.stopAnnouncement(context);
             VoipReporter.reportState(context, id,
                 answered ? TriggerContract.VS_ENDED : TriggerContract.VS_MISSED,
                 "call page and notification idle");
@@ -661,9 +853,14 @@ public final class IncomingCallMonitor {
             session.reported = true;
             session.done = true;
         }
+        // 界面已判定结束（对方取消/挂断/接听）：立刻停播，再上报终态。
+        VoipReporter.stopAnnouncement(activity);
         VoipReporter.reportState(activity, session.id, state, detail);
         if (TriggerContract.VS_ANSWERED.equals(state)) {
             sAnswered = true;
+            sAnsweredAt = System.currentTimeMillis();
+            sRinging = false;
+            noteAnswerConfirmed(activity);
         }
         // 超时/取消/失败后清掉当前来电，否则同一联系人再次打进来会沿用旧 call_id，
         // 被当成重复通知（fresh=false）而不播报、也不启动后台接听轮询
@@ -672,6 +869,7 @@ public final class IncomingCallMonitor {
             sNativeCallId = "";
             sNativeAt = 0;
             sCallAlive = false;
+            sRinging = false;
             sNativeUsed = true;
         }
         LogHelp.i(TAG, "voip finish id=" + session.id + " state=" + state

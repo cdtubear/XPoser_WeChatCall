@@ -23,7 +23,7 @@ public final class VoipActionReceiver extends BroadcastReceiver {
             || !ACTION_ANSWER.equals(intent.getAction())) {
             return;
         }
-        // 本地按钮不受"外部触发总开关"限制，但只有正在响铃时才会生效
-        TriggerApi.answerIncoming(context, null, false, false);
+        // 本地按钮只在响铃时生效，由手机状态源校验
+        TriggerApi.answerIncomingRemote(context);
     }
 }

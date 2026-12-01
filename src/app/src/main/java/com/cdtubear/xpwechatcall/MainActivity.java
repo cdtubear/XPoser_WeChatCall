@@ -31,6 +31,7 @@ import com.zgcwkj.comm.Friend;
 import com.zgcwkj.comm.FriendSync;
 import com.zgcwkj.comm.LogHelp;
 import com.zgcwkj.comm.ShortcutHelp;
+import com.zgcwkj.comm.TriggerContract;
 import com.cdtubear.xpwechatcall.widget.CallWidgetProvider;
 
 import org.json.JSONArray;

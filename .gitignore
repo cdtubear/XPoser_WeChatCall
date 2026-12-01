@@ -10,6 +10,11 @@ build/
 # Local configuration file (sdk path, etc)
 local.properties
 build_install.bat
+build-errors.txt
+
+# Test output (scripts archive stays in test-scripts/)
+/test-output/*
+!/test-output/.gitkeep
 
 # Log/OS Files
 *.log

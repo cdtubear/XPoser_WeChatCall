@@ -26,6 +26,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelUuid;
 
+import com.cdtubear.xpwechatcall.remote.RemoteRuntime;
+import com.cdtubear.xpwechatcall.remote.RemoteSession;
+import com.cdtubear.xpwechatcall.remote.RemoteTransport;
 import com.zgcwkj.comm.LogHelp;
 import com.zgcwkj.comm.TriggerContract;
 
@@ -45,9 +48,9 @@ import java.util.concurrent.Executors;
  * 蓝牙触发管理器
  *
  * 手机作为 BLE 外设（GATT Server）广播 Nordic UART Service。外部设备
- * 连接后向 RX 特征写入 UTF-8 JSON 指令，手机通过 TX 特征 Notify 返回
- * 响应和终态结果。指令最终交给 TriggerApi，与 HTTP / Provider 共用同一套
- * 好友解析、忙状态、幂等和超时逻辑。
+ * 连接后向 RX 特征写入 UTF-8 JSON 帧，手机通过 TX 特征 Notify 返回
+ * ready/state/ack/res。BLE 与 TCP 8791 共用同一个 RemoteSession，
+ * 去重键为 (sess, boot, seq)。
  */
 @SuppressLint("MissingPermission")
 public final class BluetoothTriggerManager {
@@ -69,10 +72,8 @@ public final class BluetoothTriggerManager {
     private final Map<String, BluetoothDevice> connected = new ConcurrentHashMap<>();
     /** 已订阅 TX Notify 的设备地址 */
     private final Set<String> subscribed = ConcurrentHashMap.newKeySet();
-    /** request_id -> 设备地址，用于把终态结果发回发起方 */
-    private final Map<String, String> requestDevices = new ConcurrentHashMap<>();
-    /** 已发送过终态的设备请求，避免重复状态回报导致重复通知 */
-    private final Set<String> terminalSent = ConcurrentHashMap.newKeySet();
+    /** 每个连接的遥控传输适配器 */
+    private final Map<String, BleTransport> remoteTransports = new ConcurrentHashMap<>();
     /** 每个连接的 MTU，默认 23 */
     private final Map<String, Integer> mtuMap = new ConcurrentHashMap<>();
     /** 连接建立时间，用于展示连接时长 */
@@ -239,8 +240,13 @@ public final class BluetoothTriggerManager {
         buffers.clear();
         connected.clear();
         subscribed.clear();
-        requestDevices.clear();
-        terminalSent.clear();
+        var session = RemoteRuntime.session();
+        if (session != null) {
+            for (var transport : remoteTransports.values()) {
+                session.detach(transport);
+            }
+        }
+        remoteTransports.clear();
         mtuMap.clear();
         connectedAt.clear();
         lastSeen.clear();
@@ -252,35 +258,6 @@ public final class BluetoothTriggerManager {
         }
         notifyStatus();
         LogHelp.i(TAG, "bluetooth trigger stopped");
-    }
-
-    /**
-     * 服务收到终态时调用，把结果 Notify 给发起请求的设备
-     */
-    public void notifyTerminal(JSONObject record) {
-        if (record == null) {
-            return;
-        }
-        var requestId = record.optString("request_id", "");
-        var state = record.optString("state", "");
-        if (!terminalSent.add(requestId)) {
-            return;
-        }
-        lastResult = requestId + " " + state;
-        var address = requestDevices.remove(requestId);
-        var event = BtProtocol.resultEvent(record);
-        if (address != null && !address.isEmpty()) {
-            var device = connected.get(address);
-            if (device != null) {
-                send(device, event);
-            }
-        } else if (BtProtocol.SOURCE_BT.equals(record.optString("source", ""))) {
-            // 服务重启导致映射丢失时，仅对蓝牙发起的请求广播，避免把 HTTP 结果泄露给 BLE 设备
-            for (var device : connected.values()) {
-                send(device, event);
-            }
-        }
-        notifyStatus();
     }
 
     private boolean hasPermissions() {
@@ -384,6 +361,12 @@ public final class BluetoothTriggerManager {
                 connected.put(address, device);
                 connectedAt.put(address, System.currentTimeMillis());
                 commandCount.putIfAbsent(address, 0);
+                var transport = new BleTransport(address, device);
+                remoteTransports.put(address, transport);
+                var session = RemoteRuntime.session();
+                if (session != null) {
+                    session.attach(transport);
+                }
                 LogHelp.i(TAG, "BLE connected: " + BtProtocol.deviceLabel(device));
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connected.remove(address);
@@ -394,6 +377,11 @@ public final class BluetoothTriggerManager {
                 lastSeen.remove(address);
                 commandCount.remove(address);
                 lastCommandByDevice.remove(address);
+                var transport = remoteTransports.remove(address);
+                var session = RemoteRuntime.session();
+                if (transport != null && session != null) {
+                    session.detach(transport);
+                }
                 LogHelp.i(TAG, "BLE disconnected: " + BtProtocol.deviceLabel(device));
             }
             notifyStatus();
@@ -425,6 +413,20 @@ public final class BluetoothTriggerManager {
                 if (value != null && value.length > 0
                     && (value[0] == 0x01 || value[0] == 0x02)) {
                     subscribed.add(address);
+                    // 设备此刻才真正能收 Notify：补发 ready 和当前状态
+                    var transport = remoteTransports.get(address);
+                    var session = RemoteRuntime.session();
+                    if (transport != null && session != null) {
+                        session.onTransportReady(transport);
+                        // CCCD 回调内立即 notify 可能被协议栈拒绝；稍后重发一次 ready。
+                        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                            var laterSession = RemoteRuntime.session();
+                            var laterTransport = remoteTransports.get(address);
+                            if (laterSession != null && laterTransport != null) {
+                                laterSession.onTransportReady(laterTransport);
+                            }
+                        }, 400);
+                    }
                 } else {
                     subscribed.remove(address);
                 }
@@ -479,31 +481,58 @@ public final class BluetoothTriggerManager {
     }
 
     private void process(BluetoothDevice device, String line) {
-        var request = BtProtocol.parse(line);
-        if (request == null) {
+        var frame = BtProtocol.parse(line);
+        if (frame == null) {
             sendError(device, TriggerContract.E_BAD_REQUEST, "invalid json");
-            return;
-        }
-        // Token 校验是执行任何真实动作（包括发起通话）的前置条件
-        if (!BtProtocol.authorized(context, request)) {
-            sendError(device, TriggerContract.E_UNAUTHORIZED, "invalid token");
             return;
         }
 
         var address = BtProtocol.deviceAddress(device);
-        var action = request.optString("action", BtProtocol.ACTION_CALL).trim();
+        var transport = remoteTransports.get(address);
+        if (transport == null) {
+            // 连接回调可能晚于第一帧写入，补一个适配器
+            transport = new BleTransport(address, device);
+            remoteTransports.put(address, transport);
+            var created = RemoteRuntime.session();
+            if (created != null) {
+                created.attach(transport);
+            }
+        }
+        var session = RemoteRuntime.session();
+        if (session == null) {
+            sendError(device, TriggerContract.E_INTERNAL, "remote session not running");
+            return;
+        }
+
+        var type = frame.optString("t", "");
         lastSeen.put(address, System.currentTimeMillis());
         commandCount.merge(address, 1, Integer::sum);
-        lastCommandByDevice.put(address, action);
-        lastCommand = action + " " + BtProtocol.deviceLabel(device);
-        var response = BtCommandHandler.handle(context, request);
-        var requestId = response.optString("request_id", "");
-        if (BtProtocol.ACTION_CALL.equalsIgnoreCase(action)
-            && !requestId.isEmpty() && response.optBoolean("ok", false)) {
-            requestDevices.put(requestId, address);
-        }
-        send(device, response);
+        lastCommandByDevice.put(address, type + " " + frame.optString("k", ""));
+        lastCommand = type + " " + frame.optString("k", "") + " "
+            + BtProtocol.deviceLabel(device);
+        lastResult = type + " " + frame.optString("k", "");
+        session.onFrame(transport, frame);
         notifyStatus();
+    }
+
+    /**
+     * 遥控链路诊断：TCP 端口、会话号、事件号、两条链路的就绪状态。
+     */
+    public JSONObject remoteStatus() {
+        var out = new JSONObject();
+        try {
+            var session = RemoteRuntime.session();
+            if (session != null) {
+                out.put("session", session.status());
+            }
+            out.put("tcp_port", TriggerContract.REMOTE_PORT);
+            out.put("ble_subscribed", subscribed.size());
+            out.put("ble_devices", connected.size());
+            out.put("last_command", lastCommand);
+        } catch (Exception ignored) {
+            // 忽略
+        }
+        return out;
     }
 
     private boolean isBonded(BluetoothDevice device) {
@@ -521,20 +550,21 @@ public final class BluetoothTriggerManager {
     /**
      * 发送响应；超过当前 MTU 时自动分片，格式为 @序号/总数:内容
      */
-    private void send(BluetoothDevice device, JSONObject json) {
+    private boolean send(BluetoothDevice device, JSONObject json) {
         if (device == null || json == null) {
-            return;
+            return false;
         }
         var address = BtProtocol.deviceAddress(device);
         if (!subscribed.contains(address)) {
-            LogHelp.w(TAG, "BLE notify skipped, TX not subscribed: "
+            // 设备尚未写 CCCD：固件应在服务发现后立即订阅；此处继续尝试，
+            // 若协议栈拒绝会在下面记录明确日志，便于定位“只能下发不能回读”。
+            LogHelp.w(TAG, "BLE notify before TX subscribed: "
                 + BtProtocol.deviceLabel(device));
-            return;
         }
         var tx = txCharacteristic;
         var gattServer = server;
         if (tx == null || gattServer == null) {
-            return;
+            return false;
         }
         var payload = json.toString();
         var mtu = mtuMap.getOrDefault(address, 23);
@@ -552,17 +582,24 @@ public final class BluetoothTriggerManager {
                 : "@" + (i + 1) + "/" + chunks.size() + ":";
             var data = (prefix + chunks.get(i)).getBytes(StandardCharsets.UTF_8);
             try {
+                var sent = true;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gattServer.notifyCharacteristicChanged(device, tx, false, data);
+                    sent = gattServer.notifyCharacteristicChanged(device, tx, false, data)
+                        == android.bluetooth.BluetoothStatusCodes.SUCCESS;
                 } else {
                     tx.setValue(data);
                     gattServer.notifyCharacteristicChanged(device, tx, false);
                 }
+                if (!sent) {
+                    LogHelp.w(TAG, "BLE notify refused by stack: " + address);
+                    return false;
+                }
             } catch (Throwable e) {
                 LogHelp.w(TAG, "BLE notify failed: " + e.getMessage());
-                return;
+                return false;
             }
         }
+        return true;
     }
 
     /**
@@ -642,6 +679,75 @@ public final class BluetoothTriggerManager {
             }
         }
     };
+
+    /**
+     * BLE 侧的遥控传输适配器：把 Notify 当成一条“无连接”的可靠下行。
+     * 设备写 CCCD 成功后才算 ready，之后与 TCP 一样参与状态推送。
+     */
+    private final class BleTransport implements RemoteTransport {
+
+        private final String address;
+        private final BluetoothDevice device;
+        private volatile boolean readySent;
+
+        BleTransport(String address, BluetoothDevice device) {
+            this.address = address;
+            this.device = device;
+        }
+
+        @Override
+        public String name() {
+            return "ble";
+        }
+
+        @Override
+        public boolean isReady() {
+            // 不能把本进程的 subscribed 集合当成唯一依据：GATT 服务重启后，
+            // 设备侧 CCCD 可能仍是开启状态，但本进程还没收到新的写入回调。
+            return readySent && connected.containsKey(address) && server != null;
+        }
+
+        @Override
+        public String peer() {
+            return address;
+        }
+
+        @Override
+        public void close() {
+            try {
+                var gattServer = server;
+                if (gattServer != null) {
+                    gattServer.cancelConnection(device);
+                }
+            } catch (Throwable e) {
+                LogHelp.w(TAG, "BLE close failed: " + e.getMessage());
+            }
+        }
+
+        @Override
+        public boolean send(JSONObject frame) {
+            if (frame == null) {
+                return false;
+            }
+            // 不在这里用 subscribed 拦截：设备侧 CCCD 可能仍开着，只是本进程
+            // 的订阅集合在服务重启后丢了；让协议栈实际尝试一次，成功即 ready。
+            var ok = BluetoothTriggerManager.this.send(device, frame);
+            if (ok) {
+                readySent = true;
+            }
+            return ok;
+        }
+
+        @Override
+        public void onPong() {
+            // BLE 无 RTT 统计
+        }
+
+        @Override
+        public long rttMs() {
+            return -1;
+        }
+    }
 
     private void notifyStatus() {
         var listener = statusListener;

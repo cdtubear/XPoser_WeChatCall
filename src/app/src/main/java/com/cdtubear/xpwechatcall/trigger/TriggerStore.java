@@ -8,14 +8,10 @@ import com.zgcwkj.comm.TriggerContract;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
- * 触发请求与结果存储
+ * 最近一次发起请求的执行阶段记录
  *
- * 保存在应用私有的 SharedPreferences 中，模块进程被回收后仍可查询。
- * 所有方法都在类锁内执行，HTTP 线程与 Provider 线程不会互相覆盖。
+ * 仅用于本地诊断（微信进程回传点击到了哪一步），不再承担超时、忙判断和 HTTP 回调。
  */
 public final class TriggerStore {
 
@@ -35,8 +31,7 @@ public final class TriggerStore {
      * 创建请求；已存在相同 request_id 时直接返回旧记录
      */
     public static synchronized JSONObject create(Context context, String id, String wxid,
-                                                  String type, int timeoutSec, String callback,
-                                                  String source) {
+                                                  String type) {
         var existing = read(context, id);
         if (existing != null) {
             return existing;
@@ -51,10 +46,6 @@ public final class TriggerStore {
             record.put("type", type);
             record.put("created", now);
             record.put("updated", now);
-            record.put("timeout_sec", timeoutSec);
-            record.put("notified", false);
-            record.put("callback", callback == null ? "" : callback);
-            record.put("source", source == null ? "" : source);
             record.put("steps", new JSONArray().put(TriggerContract.S_ACCEPTED));
         } catch (Exception ignored) {
             // 忽略
@@ -68,27 +59,6 @@ public final class TriggerStore {
      */
     public static synchronized JSONObject get(Context context, String id) {
         return read(context, id);
-    }
-
-    /**
-     * 当前是否有未结束的请求
-     *
-     * @return 正在进行的 request_id，没有则返回 null
-     */
-    public static synchronized String busyRequestId(Context context) {
-        var now = System.currentTimeMillis();
-        for (var record : all(context)) {
-            var state = record.optString("state", "");
-            if (TriggerContract.isTerminal(state)) {
-                continue;
-            }
-            var timeout = record.optInt("timeout_sec", TriggerContract.DEF_TIMEOUT) * 1000L;
-            var created = record.optLong("created", now);
-            if (now - created <= timeout) {
-                return record.optString("request_id", "");
-            }
-        }
-        return null;
     }
 
     /**
@@ -106,9 +76,8 @@ public final class TriggerStore {
         if (TriggerContract.isTerminal(current)) {
             return record;
         }
-        if (TriggerContract.S_FAILED.equals(state)) {
-            // 失败可以直接覆盖进行中的状态
-        } else if (TriggerContract.stateRank(state) <= TriggerContract.stateRank(current)) {
+        if (!TriggerContract.S_FAILED.equals(state)
+            && TriggerContract.stateRank(state) <= TriggerContract.stateRank(current)) {
             return record;
         }
         try {
@@ -135,77 +104,6 @@ public final class TriggerStore {
         return record;
     }
 
-    /**
-     * 单个请求超时检查
-     *
-     * @return 刚被标记为超时的记录，否则 null
-     */
-    public static synchronized JSONObject checkTimeout(Context context, String id) {
-        var record = read(context, id);
-        if (record == null || TriggerContract.isTerminal(record.optString("state", ""))) {
-            return null;
-        }
-        if (!isTimedOut(record, System.currentTimeMillis())) {
-            return null;
-        }
-        return update(context, id, TriggerContract.S_FAILED,
-            TriggerContract.E_TIMEOUT, "no result before timeout");
-    }
-
-    /**
-     * 扫描全部请求并标记超时
-     */
-    public static synchronized List<JSONObject> expireAll(Context context) {
-        var list = new ArrayList<JSONObject>();
-        var now = System.currentTimeMillis();
-        for (var record : all(context)) {
-            var state = record.optString("state", "");
-            if (TriggerContract.isTerminal(state) || !isTimedOut(record, now)) {
-                continue;
-            }
-            var id = record.optString("request_id", "");
-            var updated = update(context, id, TriggerContract.S_FAILED,
-                TriggerContract.E_TIMEOUT, "no result before timeout");
-            if (updated != null) {
-                list.add(updated);
-            }
-        }
-        return list;
-    }
-
-    /**
-     * 领取一次回调发送权，避免状态重复上报导致重复回调
-     */
-    public static synchronized JSONObject claimCallback(Context context, String id) {
-        var record = read(context, id);
-        if (record == null) {
-            return null;
-        }
-        if (!TriggerContract.isTerminal(record.optString("state", ""))) {
-            return null;
-        }
-        if (record.optBoolean("notified", false)) {
-            return null;
-        }
-        var callback = record.optString("callback", "");
-        if (callback.isEmpty()) {
-            return null;
-        }
-        try {
-            record.put("notified", true);
-        } catch (Exception ignored) {
-            // 忽略
-        }
-        write(context, id, record);
-        return record;
-    }
-
-    private static boolean isTimedOut(JSONObject record, long now) {
-        var timeout = record.optInt("timeout_sec", TriggerContract.DEF_TIMEOUT) * 1000L;
-        var created = record.optLong("created", now);
-        return timeout > 0 && now - created > timeout;
-    }
-
     private static JSONObject read(Context context, String id) {
         if (id == null || id.isEmpty()) {
             return null;
@@ -225,28 +123,13 @@ public final class TriggerStore {
         prefs(context).edit().putString(KEY_PREFIX + id, record.toString()).commit();
     }
 
-    private static List<JSONObject> all(Context context) {
-        var list = new ArrayList<JSONObject>();
-        for (var entry : prefs(context).getAll().entrySet()) {
-            if (!entry.getKey().startsWith(KEY_PREFIX) || !(entry.getValue() instanceof String)) {
-                continue;
-            }
-            try {
-                list.add(new JSONObject((String) entry.getValue()));
-            } catch (Exception ignored) {
-                // 跳过损坏记录
-            }
-        }
-        return list;
-    }
-
     /**
      * 清理过期记录，避免 SharedPreferences 无限增长
      */
     private static void prune(Context context) {
         var now = System.currentTimeMillis();
         var editor = prefs(context).edit();
-        var records = new ArrayList<JSONObject>();
+        var records = new java.util.ArrayList<JSONObject>();
         for (var entry : prefs(context).getAll().entrySet()) {
             if (!entry.getKey().startsWith(KEY_PREFIX) || !(entry.getValue() instanceof String)) {
                 continue;

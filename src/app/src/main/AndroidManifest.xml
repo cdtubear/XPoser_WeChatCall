@@ -5,7 +5,7 @@
     <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
     <uses-permission android:name="com.android.launcher.permission.UNINSTALL_SHORTCUT" />
 
-    <!-- 外部触发服务：HTTP 监听、前台保活、结果回调 -->
+    <!-- 遥控服务：TCP 8791 / BLE 常驻、前台保活 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -87,7 +87,7 @@
             android:authorities="com.cdtubear.xpwechatcall.friends"
             android:exported="true" />
 
-        <!-- 外部触发 Provider：Tasker / adb / 其它 App 可调用，需 Token -->
+        <!-- 微信进程内部通道：只允许 com.tencent.mm 调用（按 UID 校验） -->
         <provider
             android:name=".trigger.TriggerProvider"
             android:authorities="com.cdtubear.xpwechatcall.trigger"
@@ -100,7 +100,7 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
-        <!-- 外部触发设置页 -->
+        <!-- 遥控设置页 -->
         <activity
             android:name=".TriggerSettingsActivity"
             android:exported="false"
@@ -111,7 +111,7 @@
             android:name=".voip.VoipActionReceiver"
             android:exported="false" />
 
-        <!-- 外部触发服务：HTTP 监听 + BLE GATT 外设（前台服务） -->
+        <!-- 遥控服务：TCP 8791 + BLE GATT 外设（前台服务） -->
         <service
             android:name=".trigger.TriggerService"
             android:exported="false"
@@ -119,10 +119,10 @@
             android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="webhook call trigger" />
+                android:value="remote call service" />
         </service>
 
-        <!-- 开机恢复外部触发服务 -->
+        <!-- 开机恢复遥控服务 -->
         <receiver
             android:name=".trigger.BootReceiver"
             android:exported="true">

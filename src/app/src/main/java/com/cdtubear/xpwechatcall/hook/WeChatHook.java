@@ -94,6 +94,7 @@ public class WeChatHook {
         }
         var callType = intent.getStringExtra(ShortcutHelp.EXTRA_CALL_TYPE);
         var requestId = intent.getStringExtra(TriggerContract.EXTRA_REQUEST_ID);
+        var nickname = intent.getStringExtra(ShortcutHelp.EXTRA_NICKNAME);
 
         // 清理参数，避免微信复用同一 Intent 时重复发起通话
         intent.removeExtra(ShortcutHelp.EXTRA_WXID);
@@ -104,7 +105,7 @@ public class WeChatHook {
         var video = !ShortcutHelp.CALL_VOICE.equals(callType);
         log("start call wxid=" + wxid + " video=" + video
             + (requestId == null ? "" : " request=" + requestId));
-        UiCallHelper.startCall(activity, wxid, video, requestId);
+        UiCallHelper.startCall(activity, wxid, video, requestId, nickname);
     }
 
     private void log(String message) {

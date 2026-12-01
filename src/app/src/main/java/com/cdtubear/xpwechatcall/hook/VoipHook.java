@@ -5,9 +5,12 @@ import android.app.AndroidAppHelper;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.media.AudioManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -69,7 +72,10 @@ public final class VoipHook {
         hookLifecycle(clazz, "onNewIntent", new Class<?>[]{Intent.class},
             (activity, param) -> dispatch(activity, "onNewIntent"));
         hookLifecycle(clazz, "onDestroy", new Class<?>[0],
-            (activity, param) -> IncomingCallMonitor.onDestroy(activity));
+            (activity, param) -> {
+                IncomingCallMonitor.onDestroy(activity);
+                noteOutgoingEnd(activity);
+            });
         log("hooked " + VIDEO_ACTIVITY);
         hookCallStart(loader);
         hookNotifications();
@@ -101,7 +107,9 @@ public final class VoipHook {
                             var video = Boolean.TRUE.equals(param.args[3]);
                             log("voip start user=" + user + " outgoing=" + outgoing
                                 + " video=" + video);
-                            if (!outgoing) {
+                            if (outgoing) {
+                                noteOutgoingStart(user, video);
+                            } else {
                                 IncomingCallMonitor.noteNativeIncoming(user, video);
                             }
                         } catch (Throwable e) {
@@ -129,13 +137,13 @@ public final class VoipHook {
                             var video = XposedHelpers.getBooleanField(self, "s");
                             log("voip ring user=" + user + " outgoing=" + outgoing
                                 + " video=" + video);
-                            if (!outgoing) {
-                                if (user != null && !user.isEmpty()) {
-                                    IncomingCallMonitor.noteNativeIncoming(user, video);
-                                } else {
-                                    // 个别版本振铃时还没填联系人，稍后再读一次
-                                    retryRingUser(self, video, 0);
-                                }
+                            if (outgoing) {
+                                noteOutgoingStart(user, video);
+                            } else if (user != null && !user.isEmpty()) {
+                                IncomingCallMonitor.noteNativeIncoming(user, video);
+                            } else {
+                                // 个别版本振铃时还没填联系人，稍后再读一次
+                                retryRingUser(self, video, 0);
                             }
                         } catch (Throwable e) {
                             log("voip ring parse failed: " + e);
@@ -197,6 +205,8 @@ public final class VoipHook {
     /** 最近一次通话 Activity / Intent，最小化后接听命令靠它把界面拉回前台 */
     private static volatile WeakReference<Activity> sCallActivity =
         new WeakReference<>(null);
+    /** 只注册一次：模块 App 广播取消去电，避免无界面的微信子进程误清状态 */
+    private static volatile BroadcastReceiver sCancelReceiver;
     private static volatile Intent sCallIntent;
     private static volatile android.app.PendingIntent sCallPendingIntent;
     /** 通知 contentIntent 的抓取时间，通知被清掉后在有效期内仍可打开通话页 */
@@ -205,7 +215,11 @@ public final class VoipHook {
     private static volatile String sCallPendingName = "";
     /** 微信来电/通话中通知上的操作按钮，悬浮通知和最小化时直接用它接听/挂断 */
     private static volatile Notification.Action[] sCallActions = new Notification.Action[0];
+    /** 操作按钮所属通知的抓取时间，避免旧通话的按钮被新通话误用 */
+    private static volatile long sCallActionsAt;
     private static volatile boolean sPendingAnswer;
+    /** 接听链代次：D 到来或换来电时递增，旧重试回调即使看到 pending=true 也必须退出 */
+    private static volatile int sAnswerGeneration;
     /** 开始执行接听前是否已经在通话音频模式，用于避免把响铃误判成已接听 */
     private static volatile boolean sAnswerAudioInCallBefore;
     /** 待接听命令属于哪一通电话，换来电时必须丢弃旧命令 */
@@ -221,9 +235,16 @@ public final class VoipHook {
     private static Handler sAnswerHandler;
     /** 常驻命令轮询只启动一次，避免每次 onResume 都清掉正在重试的接听/挂断任务 */
     private static volatile boolean sAnswerWatchRunning;
-    /** 最近一次看到通话/命令的时间；空闲超过阈值就停掉 700ms 轮询 */
+    /** 最近一次看到通话/命令的时间；空闲超过阈值就停掉轮询 */
     private static volatile long sAnswerWatchActiveAt;
     private static final long ANSWER_WATCH_IDLE_MS = 20_000L;
+    /** 去电会话：发起后用于 D 键挂断与状态回报 */
+    private static volatile long sOutgoingAt;
+    private static volatile String sOutgoingName = "";
+    private static volatile boolean sOutgoingVideo;
+    private static volatile boolean sOutgoingCancelRunning;
+    private static volatile long sOutgoingCancelSeen;
+    private static final long OUTGOING_TTL_MS = 180_000L;
 
     /** 最近一次通话通知的 contentIntent，通知被用户清掉后仍可用于打开通话页 */
     public static android.app.PendingIntent cachedCallPendingIntent() {
@@ -307,6 +328,16 @@ public final class VoipHook {
         }
         log("voip activity " + where + ": " + activity.getClass().getName());
         sCallActivity = new WeakReference<>(activity);
+        var app = activity.getApplicationContext();
+        if (app != null) {
+            ensureCancelReceiver(app);
+            // D 在 VideoActivity 还没创建时到达：页面一出现就检查一次待取消请求。
+            var pendingCancel = VoipReporter.pollOutgoingCancel(app, sOutgoingCancelSeen);
+            if (pendingCancel > 0 && !sOutgoingCancelRunning) {
+                log("voip outgoing cancel seen on " + where + " at=" + pendingCancel);
+                handleOutgoingCancel(app, pendingCancel);
+            }
+        }
         if ("onCreate".equals(where) || "onNewIntent".equals(where)) {
             try {
                 sCallIntent = new Intent(activity.getIntent());
@@ -381,10 +412,15 @@ public final class VoipHook {
                             return;
                         }
                         var mode = (Integer) param.args[0];
-                        if (mode == AudioManager.MODE_IN_COMMUNICATION
-                            && IncomingCallMonitor.hasCall()) {
-                            IncomingCallMonitor.noteAnswered(
-                                AndroidAppHelper.currentApplication());
+                        if (mode == AudioManager.MODE_IN_COMMUNICATION) {
+                            var app = AndroidAppHelper.currentApplication();
+                            if (IncomingCallMonitor.hasCall() && app != null) {
+                                IncomingCallMonitor.noteAnswered(app);
+                            } else if (sOutgoingAt > 0 && app != null) {
+                                // 去电接通：微信把音频切到通话模式
+                                VoipReporter.reportOutgoingState(app, "ANSWERED");
+                                log("voip outgoing answered by audio mode");
+                            }
                         }
                     }
                 });
@@ -455,8 +491,30 @@ public final class VoipHook {
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
+                        var argsText = java.util.Arrays.toString(param.args);
                         log("service stopForeground "
-                            + param.thisObject.getClass().getName());
+                            + param.thisObject.getClass().getName()
+                            + " args=" + argsText);
+                        var remove = false;
+                        for (var arg : param.args) {
+                            if (arg instanceof Boolean && (Boolean) arg) {
+                                remove = true;
+                            } else if (arg instanceof Integer
+                                && (((Integer) arg) & Service.STOP_FOREGROUND_REMOVE) != 0) {
+                                remove = true;
+                            }
+                        }
+                        if (remove
+                            && (sCallNotifId != Integer.MIN_VALUE
+                                || IncomingCallMonitor.hasCall())) {
+                            // stopForeground(REMOVE) 是微信对方取消/挂断时常走的路，
+                            // 它不一定再调 NotificationManager.cancel。
+                            log("service stopForeground removed call notification");
+                            sCallNotifId = Integer.MIN_VALUE;
+                            sCallNotifTag = null;
+                            IncomingCallMonitor.noteCallGone(
+                                AndroidAppHelper.currentApplication());
+                        }
                         // 最小化时微信也会 stopForeground，这里只记录，不当作挂断。
                         // 但悬浮横幅刚点过拒接时没有通话页，服务停掉就是对方已被拒接。
                         var rejectAt = sOverlayRejectAt;
@@ -753,8 +811,25 @@ public final class VoipHook {
                 var activity = sCallActivity.get();
                 var app = AndroidAppHelper.currentApplication();
                 var id = IncomingCallMonitor.getCallId();
+                if (app != null) {
+                    // D 键挂断“已发起但未接通”的去电：每轮都检查取消请求
+                    var cancelAt = VoipReporter.pollOutgoingCancel(app, sOutgoingCancelSeen);
+                    if (cancelAt > 0) {
+                        sOutgoingCancelSeen = cancelAt;
+                        if (!sOutgoingCancelRunning) {
+                            log("voip outgoing cancel requested at=" + cancelAt);
+                            performOutgoingCancel(app, 0);
+                        }
+                    }
+                }
                 if (app == null || id.isEmpty()) {
                     lastId = "";
+                    if (sOutgoingAt > 0) {
+                        // 去电没有来电 id，但只要还在响铃/通话就得保持轮询
+                        sAnswerWatchActiveAt = System.currentTimeMillis();
+                        sAnswerHandler.postDelayed(this, 250L);
+                        return;
+                    }
                     // 悬浮窗/最小化来电没有页面可扫描，通知 Hook 也可能晚于通知发出：
                     // 空闲时定期补读活动通知，避免接口一直 BUSY
                     var now = System.currentTimeMillis();
@@ -770,7 +845,7 @@ public final class VoipHook {
                         lastScan = now;
                         scanActiveNotifications(app, true);
                     }
-                    sAnswerHandler.postDelayed(this, 700L);
+                    sAnswerHandler.postDelayed(this, 250L);
                     return;
                 }
                 sAnswerWatchActiveAt = System.currentTimeMillis();
@@ -781,7 +856,7 @@ public final class VoipHook {
                 refreshSurface(app, id, activity);
                 if (!sPendingCommandId.isEmpty()) {
                     // 上一条命令还在执行/重试中，不要再领新命令，避免重复点击
-                    sAnswerHandler.postDelayed(this, 700L);
+                    sAnswerHandler.postDelayed(this, 250L);
                     return;
                 }
                 var polled = VoipReporter.pollCommand(app, id);
@@ -801,9 +876,207 @@ public final class VoipHook {
                     sAnswerHandler.postDelayed(this, 1_200L);
                     return;
                 }
-                sAnswerHandler.postDelayed(this, 700L);
+                sAnswerHandler.postDelayed(this, 250L);
             }
         });
+    }
+
+    /** 微信开始拨出电话：记下会话，供 D 键挂断和状态回报 */
+    private static void noteOutgoingStart(String name, boolean video) {
+        sOutgoingAt = System.currentTimeMillis();
+        sOutgoingName = name == null ? "" : name;
+        sOutgoingVideo = video;
+        sOutgoingCancelRunning = false;
+        var app = AndroidAppHelper.currentApplication();
+        if (app != null) {
+            VoipReporter.reportOutgoingState(app, "DIALING");
+        }
+        // 去电期间也要轮询 D 键取消命令；不能只在来电时启动 watcher。
+        startAnswerWatch();
+    }
+
+    /** 通话页销毁：如果这通是模块/用户拨出的，回报 ENDED */
+    private static void noteOutgoingEnd(Activity activity) {
+        if (sOutgoingAt <= 0) {
+            return;
+        }
+        if (sOutgoingCancelRunning) {
+            // D 键取消链自己在确认结束并回报 CANCELLED，避免先报 ENDED
+            return;
+        }
+        if (activity != null && activity.isFinishing() && hasAnotherCallUi(activity)) {
+            // 同一通电话切换页面，不能当成结束
+            return;
+        }
+        var app = AndroidAppHelper.currentApplication();
+        if (app != null) {
+            VoipReporter.reportOutgoingState(app, "ENDED");
+        }
+        log("voip outgoing ended name=" + sOutgoingName);
+        sOutgoingAt = 0;
+        sOutgoingName = "";
+        sOutgoingCancelRunning = false;
+    }
+
+    private static boolean hasAnotherCallUi(Activity activity) {
+        var current = sCallActivity.get();
+        return current != null && current != activity
+            && !current.isDestroyed() && !current.isFinishing();
+    }
+
+    private static void ensureCancelReceiver(Context app) {
+        if (sCancelReceiver != null || app == null) {
+            return;
+        }
+        synchronized (VoipHook.class) {
+            if (sCancelReceiver != null) {
+                return;
+            }
+            var receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    var app = AndroidAppHelper.currentApplication();
+                    var cancelAt = intent == null ? 0L : intent.getLongExtra("cancel_at", 0L);
+                    // 微信有多个进程；只有持有 VideoActivity/悬浮窗的进程才处理。
+                    if (app == null || sCallActivity.get() == null
+                        && !IncomingCallUi.hasBanner() && !IncomingCallUi.hasMini()) {
+                        return;
+                    }
+                    log("voip outgoing cancel broadcast at=" + cancelAt);
+                    handleOutgoingCancel(app, cancelAt);
+                }
+            };
+            var filter = new IntentFilter(TriggerContract.ACTION_OUTGOING_CANCEL);
+            try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
+                } else {
+                    app.registerReceiver(receiver, filter);
+                }
+                sCancelReceiver = receiver;
+                log("voip outgoing cancel receiver ready");
+            } catch (Throwable e) {
+                log("voip outgoing cancel receiver failed: " + e);
+            }
+        }
+    }
+
+    private static void handleOutgoingCancel(Context app, long cancelAt) {
+        if (cancelAt > sOutgoingCancelSeen) {
+            sOutgoingCancelSeen = cancelAt;
+        }
+        if (sOutgoingAt <= 0) {
+            sOutgoingAt = cancelAt > 0 ? cancelAt : System.currentTimeMillis();
+        }
+        if (!sOutgoingCancelRunning) {
+            performOutgoingCancel(app, 0);
+        }
+    }
+
+    /** D 键挂断“已发起但未接通”的去电：点页面挂断键/通知按钮，
+     * 成功后回报 CANCELLED，让遥控器立即回到空闲。
+     */
+    private static void performOutgoingCancel(Context app, int attempt) {
+        log("voip outgoing cancel enter attempt=" + attempt
+            + " at=" + sOutgoingAt + " ui=" + hasLiveCallUi());
+        if (sOutgoingAt <= 0) {
+            // Hook 没抓到拨出起点时，用取消请求时间兜底。
+            // 此时微信可能还没把 VideoActivity 画出来，不能直接判定结束。
+            sOutgoingAt = System.currentTimeMillis();
+        }
+        if (System.currentTimeMillis() - sOutgoingAt > OUTGOING_TTL_MS) {
+            sOutgoingCancelRunning = false;
+            sOutgoingAt = 0;
+            return;
+        }
+        sOutgoingCancelRunning = true;
+        var activity = sCallActivity.get();
+        if (!isCallActivityUsable(activity)
+            && !IncomingCallUi.hasBanner() && !IncomingCallUi.hasMini()) {
+            // 页面还没显示时先点微信“通话中”通知上的挂断按钮。
+            // 这条路不依赖 Activity Hook，哪个微信进程拿到通知都能生效。
+            if (attempt <= 2 && sendCallNotificationAction(false)) {
+                log("voip outgoing cancel via notification attempt=" + attempt);
+                sAnswerHandler.postDelayed(() -> {
+                    if (!isCallActivityUsable(activity)) {
+                        finishOutgoingCancel(app, true);
+                        return;
+                    }
+                    performOutgoingCancel(app, attempt + 1);
+                }, 1_500L);
+                return;
+            }
+            // 刚点完“视频通话”就按 D：通话页往往要 400ms 才显示。
+            // 这里必须等页面出现再点挂断，不能先把状态清成 IDLE，
+            // 否则界面还会继续拨出去，形成“按了 D 还在通话中”。
+            // Android 13 冷启动微信时，从点击到 VideoActivity 显示可能接近 3 秒，
+            // 等待窗口给到 9 秒，覆盖慢启动；仍无页面才判定本次拨出失败。
+            if (attempt < 30) {
+                log("voip outgoing cancel wait ui attempt=" + attempt);
+                sAnswerHandler.postDelayed(
+                    () -> performOutgoingCancel(app, attempt + 1), 300L);
+                return;
+            }
+            finishOutgoingCancel(app, false);
+            return;
+        }
+        if (attempt >= 6) {
+            finishOutgoingCancel(app, false);
+            return;
+        }
+        var sent = false;
+        var usable = isCallActivityUsable(activity);
+        var focused = usable && activity.hasWindowFocus();
+        if (focused) {
+            sent = IncomingCallUi.hangup(activity);
+            log("voip outgoing cancel focused=" + sent + " attempt=" + attempt);
+        }
+        if (!sent) {
+            sent = sendCallNotificationAction(false);
+            log("voip outgoing cancel notification=" + sent + " attempt=" + attempt);
+        }
+        if (!sent && usable) {
+            sent = IncomingCallUi.hangup(activity);
+            log("voip outgoing cancel background=" + sent + " attempt=" + attempt);
+        }
+        if (!sent) {
+            if (attempt <= 1 && bringCallToFront(app)) {
+                log("voip outgoing cancel bring page attempt=" + attempt);
+                sAnswerHandler.postDelayed(
+                    () -> performOutgoingCancel(app, attempt + 1), 1_200L);
+                return;
+            }
+            finishOutgoingCancel(app, false);
+            return;
+        }
+        sAnswerHandler.postDelayed(() -> {
+            if (!isCallActivityUsable(activity)) {
+                finishOutgoingCancel(app, true);
+                return;
+            }
+            performOutgoingCancel(app, attempt + 1);
+        }, 1_500L);
+    }
+
+    private static void finishOutgoingCancel(Context app, boolean ok) {
+        sOutgoingCancelRunning = false;
+        sOutgoingAt = 0;
+        sOutgoingName = "";
+        if (app != null) {
+            VoipReporter.reportOutgoingState(app, ok ? "CANCELLED" : "ENDED");
+        }
+        log("voip outgoing cancel finished ok=" + ok);
+    }
+
+    /** 取消尚未完成的接听重试链；D 或换来电时必须先调用 */
+    private static void cancelPendingAnswer(String reason) {
+        if (sPendingAnswer || !sPendingAnswerId.isEmpty()) {
+            log("voip answer cancel reason=" + reason
+                + " id=" + sPendingAnswerId);
+        }
+        sAnswerGeneration++;
+        sPendingAnswer = false;
+        sPendingAnswerId = "";
     }
 
     /**
@@ -811,18 +1084,29 @@ public final class VoipHook {
      * 点完必须等音频模式真正切到通话，避免“接口成功但没接起来”。
      */
     private static void performAnswer(Context app, String id, Activity activity, int attempt) {
+        if (attempt == 0) {
+            // 新接听链开始，旧链的回调即使晚到也必须失效
+            sAnswerGeneration++;
+            sPendingAnswer = true;
+            sPendingAnswerId = id;
+        }
+        final int generation = sAnswerGeneration;
         var currentId = IncomingCallMonitor.getCallId();
         if (!currentId.isEmpty() && !currentId.equals(id)) {
             // 上一通的重试链不能落到新来的一通电话上
             log("voip answer drop stale id=" + id
                 + " current=" + currentId + " attempt=" + attempt);
+            sAnswerGeneration++;
             sPendingAnswer = false;
             sPendingAnswerId = "";
             sPendingCommandId = "";
             return;
         }
         if (attempt == 0) {
-            sAnswerAudioInCallBefore = IncomingCallMonitor.isAudioInCall(app);
+            // 语音来电振铃时微信也可能已经处于通话音频模式；
+            // 响铃期间不把当前模式当作“接听后变化”的基准，否则 C 永远确认不了。
+            sAnswerAudioInCallBefore = !IncomingCallMonitor.isRinging()
+                && IncomingCallMonitor.isAudioInCall(app);
         }
         if (answerConfirmed(app)) {
             reportAndAck(app, id, TriggerContract.VS_ANSWERED,
@@ -865,7 +1149,7 @@ public final class VoipHook {
                 sPendingAnswer = true;
                 sPendingAnswerId = id;
                 sAnswerHandler.postDelayed(() -> {
-                    if (!sPendingAnswer) {
+                    if (!sPendingAnswer || generation != sAnswerGeneration) {
                         return;
                     }
                     sPendingAnswer = false;
@@ -887,7 +1171,7 @@ public final class VoipHook {
                 sPendingAnswer = true;
                 sPendingAnswerId = id;
                 sAnswerHandler.postDelayed(() -> {
-                    if (!sPendingAnswer) {
+                    if (!sPendingAnswer || generation != sAnswerGeneration) {
                         return;
                     }
                     sPendingAnswer = false;
@@ -911,7 +1195,7 @@ public final class VoipHook {
                 if (bringCallToFront(app)) {
                     log("voip answer bring page attempt=" + attempt);
                     sAnswerHandler.postDelayed(() -> {
-                        if (!sPendingAnswer) {
+                        if (!sPendingAnswer || generation != sAnswerGeneration) {
                             return;
                         }
                         sPendingAnswer = false;
@@ -932,6 +1216,9 @@ public final class VoipHook {
             return;
         }
         sAnswerHandler.postDelayed(() -> {
+            if (!sPendingAnswer || generation != sAnswerGeneration) {
+                return;
+            }
             if (answerConfirmed(app)) {
                 reportAndAck(app, id, TriggerContract.VS_ANSWERED,
                     "answer confirmed by audio mode");
@@ -943,7 +1230,7 @@ public final class VoipHook {
                 reportAndAck(app, id,
                     TriggerContract.VS_ANSWER_FAILED, "answer not confirmed");
             }
-        }, 2_200L);
+        }, 1_000L);
     }
 
     /**
@@ -974,6 +1261,14 @@ public final class VoipHook {
             return;
         }
         var reject = TriggerContract.COMMAND_REJECT.equals(command);
+        // D 到达后，旧的接听重试链立即作废；否则可能在挂断后又被旧回调点一次接听。
+        cancelPendingAnswer("end command " + command);
+        if (reject && IncomingCallMonitor.isAudioInCall(app)) {
+            // 状态还没从 RINGING 翻到 ANSWERED 时，用户可能已经接起来了。
+            // 此时左侧红色键是“拒接”，点它不会挂断；按音频模式纠正为挂断。
+            log("voip reject but audio in call, treat as hangup id=" + id);
+            reject = false;
+        }
         var usable = isCallActivityUsable(activity);
         var focused = usable && activity.hasWindowFocus();
         var surface = IncomingCallUi.surfaceName(activity);
@@ -1064,6 +1359,7 @@ public final class VoipHook {
         }
         var clickedPage = usedActivity;
         var clickedBanner = IncomingCallUi.SURFACE_BANNER.equals(surface);
+        final var rejectFinal = reject;
         sAnswerHandler.postDelayed(() -> {
             var pageGone = clickedPage && activity != null
                 && (activity.isDestroyed() || activity.isFinishing());
@@ -1071,8 +1367,8 @@ public final class VoipHook {
                 IncomingCallUi.surfaceName(activity))) {
                 // 横幅已经消失，说明这次拒接/挂断确实生效；不再继续补点
                 reportAndAck(app, id,
-                    reject ? TriggerContract.VS_REJECTED : TriggerContract.VS_ENDED,
-                    reject ? "banner reject confirmed" : "banner hangup confirmed");
+                    rejectFinal ? TriggerContract.VS_REJECTED : TriggerContract.VS_ENDED,
+                    rejectFinal ? "banner reject confirmed" : "banner hangup confirmed");
                 return;
             }
             // 这里不能读模块 App 的 VoipStore；用本进程会话状态判断是否已结束。
@@ -1080,8 +1376,8 @@ public final class VoipHook {
                 || IncomingCallMonitor.getCallId().isEmpty()
                 || !id.equals(IncomingCallMonitor.getCallId())) {
                 reportAndAck(app, id,
-                    reject ? TriggerContract.VS_REJECTED : TriggerContract.VS_ENDED,
-                    reject ? "reject confirmed" : "hangup confirmed");
+                    rejectFinal ? TriggerContract.VS_REJECTED : TriggerContract.VS_ENDED,
+                    rejectFinal ? "reject confirmed" : "hangup confirmed");
                 return;
             }
             if (attempt < 3) {
@@ -1089,9 +1385,9 @@ public final class VoipHook {
             } else {
                 reportAndAck(app, id,
                     TriggerContract.VS_ANSWER_FAILED,
-                    (reject ? "reject" : "hangup") + " not confirmed");
+                    (rejectFinal ? "reject" : "hangup") + " not confirmed");
             }
-        }, reject ? 1_600L : 2_400L);
+        }, rejectFinal ? 1_600L : 2_400L);
     }
 
     /** 形态变化时主动上报，用户手动接听/最小化也能在诊断页看到 full/banner/mini */
@@ -1112,9 +1408,17 @@ public final class VoipHook {
      */
     private static void reportAndAck(Context app, String id, String state, String detail) {
         VoipReporter.reportState(app, id, state, detail);
+        if (TriggerContract.VS_ANSWERED.equals(state)) {
+            // 遥控接听走的是“点击后 1 秒确认”的链路，不一定再次触发音频模式 Hook，
+            // 这里补一次接听确认，确保扬声器联动不依赖单一信号。
+            IncomingCallMonitor.noteAnswerConfirmed(app);
+        }
         if (!sLastSurface.isEmpty()) {
             VoipReporter.reportSurface(app, id, sLastSurface);
         }
+        sAnswerGeneration++;
+        sPendingAnswer = false;
+        sPendingAnswerId = "";
         var commandId = sPendingCommandId;
         if (!commandId.isEmpty()) {
             VoipReporter.ackCommand(app, id, commandId);
@@ -1128,7 +1432,25 @@ public final class VoipHook {
 
     /** 发送微信来电/通话中通知上的“接听”或“挂断”按钮 */
     private static boolean sendCallNotificationAction(boolean answer) {
-        for (var action : sCallActions) {
+        var actions = sCallActions;
+        if (actions == null || actions.length == 0) {
+            return false;
+        }
+        var age = System.currentTimeMillis() - sCallActionsAt;
+        // 通知按钮跟着通知一起失效。旧通话留下的 Action 一旦被点，
+        // 轻则无响应，重则把下一通电话接起/挂断，必须严格限制寿命。
+        if (sCallActionsAt <= 0 || age > 90_000L) {
+            log("voip notification action skipped: stale age=" + age);
+            return false;
+        }
+        var currentName = IncomingCallMonitor.getCallName();
+        if (!sCallPendingName.isEmpty() && !currentName.isEmpty()
+            && !sCallPendingName.equals(currentName)) {
+            log("voip notification action skipped: name mismatch "
+                + sCallPendingName + " vs " + currentName);
+            return false;
+        }
+        for (var action : actions) {
             if (action == null || action.actionIntent == null) {
                 continue;
             }
@@ -1152,6 +1474,29 @@ public final class VoipHook {
             }
         }
         return false;
+    }
+
+    /** 当前进程里是否还有可见的通话页/横幅/小窗，且没有显示“已结束”文案 */
+    public static boolean hasLiveCallUi() {
+        try {
+            var activity = sCallActivity.get();
+            if (activity != null && !activity.isDestroyed() && !activity.isFinishing()
+                && !IncomingCallUi.hasEndedText(activity)) {
+                return true;
+            }
+            return IncomingCallUi.hasBanner() || IncomingCallUi.hasMini();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 通话真正结束后清掉旧通知按钮，防止下一通电话误触 */
+    public static void clearCallActions() {
+        sCallActions = new Notification.Action[0];
+        sCallActionsAt = 0L;
+        sCallPendingIntent = null;
+        sCallPendingAt = 0L;
+        sCallPendingName = "";
     }
 
     private static boolean bringCallToFront(Context app) {
@@ -1307,12 +1652,36 @@ public final class VoipHook {
             log("ignore connected notification on scan: " + name);
             return false;
         }
+        var freshActions = notification.actions == null
+            ? new Notification.Action[0] : notification.actions;
+        var freshHasCallAction = false;
+        for (var action : freshActions) {
+            if (action == null) {
+                continue;
+            }
+            var actionTitle = String.valueOf(action.title).trim();
+            var lower = actionTitle.toLowerCase();
+            if (actionTitle.contains("接听") || actionTitle.contains("拒绝")
+                || actionTitle.contains("挂断")
+                || lower.contains("answer") || lower.contains("accept")
+                || lower.contains("decline") || lower.contains("hang")
+                || lower.contains("end")) {
+                freshHasCallAction = true;
+                break;
+            }
+        }
+        // 微信在横幅消失后会把通知改成“语音通话中”，此时 actions 为空。
+        // 不能覆盖上一组“接听/拒绝”，否则横幅消失后按 C 会没有可点的按钮。
+        var actionsAge = System.currentTimeMillis() - sCallActionsAt;
+        if (freshHasCallAction || !name.equals(sCallPendingName)
+            || sCallActionsAt <= 0 || actionsAge > 90_000L) {
+            sCallActions = freshActions;
+            sCallActionsAt = System.currentTimeMillis();
+        }
         sCallName = name;
         sCallPendingIntent = notification.contentIntent;
         sCallPendingAt = System.currentTimeMillis();
         sCallPendingName = name;
-        sCallActions = notification.actions == null
-            ? new Notification.Action[0] : notification.actions;
         var actionNames = new StringBuilder();
         for (var action : sCallActions) {
             if (action != null) {

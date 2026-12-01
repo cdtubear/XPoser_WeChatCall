@@ -109,6 +109,46 @@ public final class VoipReporter {
     }
 
     /**
+     * 上报去电状态：DIALING / ANSWERED / ENDED / CANCELLED。
+     */
+    public static void reportOutgoingState(Context context, String state) {
+        if (context == null || state == null || state.isEmpty()) {
+            return;
+        }
+        var json = new JSONObject();
+        try {
+            json.put("state", state);
+        } catch (Exception e) {
+            return;
+        }
+        call(context, TriggerContract.METHOD_VOIP_OUTGOING_STATE, json.toString());
+    }
+
+    /**
+     * 轮询“取消未接通的去电”请求。
+     *
+     * @param since 上次处理过的取消时间
+     * @return 取消时间戳，0 表示没有新请求
+     */
+    public static long pollOutgoingCancel(Context context, long since) {
+        if (context == null) {
+            return 0L;
+        }
+        try {
+            var result = context.getApplicationContext().getContentResolver().call(
+                TriggerContract.CONTENT_URI, TriggerContract.METHOD_VOIP_OUTGOING_POLL,
+                Long.toString(since), null);
+            if (result == null || !result.getBoolean("cancel", false)) {
+                return 0L;
+            }
+            return result.getLong("at", 0L);
+        } catch (Throwable e) {
+            LogHelp.w(TAG, "poll outgoing cancel failed: " + e.getMessage());
+            return 0L;
+        }
+    }
+
+    /**
      * 执行完接听/拒接/挂断后确认命令；失败也要 ACK，避免无限重领。
      */
     public static void ackCommand(Context context, String callId, String commandId) {
@@ -130,6 +170,14 @@ public final class VoipReporter {
         } catch (Throwable e) {
             LogHelp.w(TAG, "ack voip command failed: " + e.getMessage());
         }
+    }
+
+    /**
+     * 来电已消失：让模块进程立刻停掉 TTS，不等终态上报。
+     * 只影响播报，不改变来电状态机。
+     */
+    public static void stopAnnouncement(Context context) {
+        call(context, TriggerContract.METHOD_VOIP_STOP_ANNOUNCE, "");
     }
 
     private static void call(Context context, String method, String payload) {

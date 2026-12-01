@@ -56,4 +56,33 @@ public final class CallReporter {
             }
         });
     }
+
+    /**
+     * 旧版点击后播报入口；1.3.18 起发起链路不再调用，仅保留兼容。
+     */
+    public static void announceOutgoing(Context context, String wxid, String name,
+                                        boolean video) {
+        if (context == null) {
+            return;
+        }
+        var json = new JSONObject();
+        try {
+            json.put("wxid", wxid == null ? "" : wxid);
+            json.put("name", name == null ? "" : name);
+            json.put("type", video ? TriggerContract.CALL_VIDEO : TriggerContract.CALL_VOICE);
+        } catch (Exception e) {
+            return;
+        }
+        var appContext = context.getApplicationContext();
+        var payload = json.toString();
+        POOL.execute(() -> {
+            try {
+                appContext.getContentResolver().call(
+                    TriggerContract.CONTENT_URI,
+                    TriggerContract.METHOD_VOIP_ANNOUNCE_OUTGOING, payload, null);
+            } catch (Throwable e) {
+                LogHelp.w("XpWeChatCall", "outgoing announce failed: " + e.getMessage());
+            }
+        });
+    }
 }

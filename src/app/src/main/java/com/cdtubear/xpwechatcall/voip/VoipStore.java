@@ -10,7 +10,7 @@ import org.json.JSONObject;
 /**
  * 最近一次微信来电的状态
  *
- * 模块进程内共享：微信进程通过 Provider 回传，HTTP / BLE / 通知按钮写入接听命令，
+ * 模块进程内共享：微信进程通过 Provider 回传，遥控器意图 / 通知按钮写入命令，
  * 微信进程再轮询命令执行点击。只保留最近一通来电，避免无限增长。
  */
 public final class VoipStore {
@@ -72,12 +72,13 @@ public final class VoipStore {
                                                   String type, long startedAt) {
         var voip = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         var existing = voip.getString(K_ID, "");
-        var fresh = !id.equals(existing);
-        // 同一通电话的通知更新不能推进 epoch，否则会把正在执行的接听/挂断误判成旧命令
+        var previousState = voip.getString(K_STATE, "");
+        // 同一 call_id 但上一通已经是终态，说明微信复用了会话标识，
+        // 这时必须按新来电重置，否则新的 RINGING 会被“已结束”门槛挡掉。
+        var fresh = !id.equals(existing) || isTerminal(previousState);
         var epoch = fresh ? voip.getLong(K_EPOCH, 0L) + 1 : voip.getLong(K_EPOCH, 0L);
         // 接听后微信会把通知改成“通话中”并继续刷新；最小化/Activity 销毁后
         // sAnswered 可能丢失，这里按已有状态兜底，绝不能把 ANSWERED 打回 RINGING。
-        var previousState = voip.getString(K_STATE, "");
         var keepState = !fresh && !previousState.isEmpty()
             && !TriggerContract.VS_RINGING.equals(previousState)
             && !TriggerContract.VS_MISSED.equals(previousState);
@@ -125,9 +126,18 @@ public final class VoipStore {
         var editor = voip.edit()
             .putString(K_STATE, state)
             .putLong(K_UPDATED, System.currentTimeMillis())
-            .putString(K_DETAIL, detail == null ? "" : detail)
-            .remove(K_COMMAND)
-            .putLong(K_COMMAND_AT, 0L);
+            .putString(K_DETAIL, detail == null ? "" : detail);
+        var command = voip.getString(K_COMMAND, "");
+        // 同一状态的周期性刷新（尤其是已接通的「通话中」提醒）绝不能清命令：
+        // 否则键盘/遥控刚入队的 hangup 还没被微信进程领取就被擦掉，表现为挂断失败。
+        // 只有真正进入终态，或响铃→接听时清掉已经完成的接听命令，才允许清理。
+        var clearCommand = isTerminal(state)
+            || (TriggerContract.VS_ANSWERED.equals(state)
+                && !TriggerContract.VS_ANSWERED.equals(previous)
+                && !TriggerContract.COMMAND_HANGUP.equals(command));
+        if (clearCommand) {
+            editor.remove(K_COMMAND).putLong(K_COMMAND_AT, 0L);
+        }
         if (TriggerContract.VS_ANSWERED.equals(state)) {
             editor.putLong(K_ANSWERED, System.currentTimeMillis());
         }
@@ -202,6 +212,8 @@ public final class VoipStore {
             LogHelp.i(TAG, "voip " + command + " duplicate ignored id=" + id);
             return id;
         }
+        // 单槽命令：新意图直接覆盖旧意图，不再排队。
+        // 微信进程执行前会重新校验当前状态，已过期的接听/挂断会自然失败。
         voip.edit()
             .putString(K_COMMAND, command)
             .putString(K_COMMAND_ID, "cmd_" + now + "_"
@@ -241,11 +253,11 @@ public final class VoipStore {
             && !TriggerContract.VS_ANSWERED.equals(current)) {
             return null;
         }
+        var now = System.currentTimeMillis();
         var command = voip.getString(K_COMMAND, "");
         if (command == null || command.isEmpty()) {
             return null;
         }
-        var now = System.currentTimeMillis();
         var at = voip.getLong(K_COMMAND_AT, 0L);
         if (at <= 0 || now - at > COMMAND_TTL_MS) {
             voip.edit().remove(K_COMMAND)
@@ -331,10 +343,20 @@ public final class VoipStore {
             return null;
         }
         var updated = voip.getLong(K_UPDATED, 0L);
-        if (updated <= 0 || System.currentTimeMillis() - updated > KEEP_MS) {
+        var state = voip.getString(K_STATE, "");
+        if (updated <= 0) {
             return null;
         }
-        var state = voip.getString(K_STATE, "");
+        if (TriggerContract.VS_ANSWERED.equals(state)) {
+            // 已接通的长通话不能被 10 分钟 TTL 清掉；但微信音频已退出时说明
+            // 结束事件漏了，主动回收，避免界面一直显示旧的通话中。
+            if (System.currentTimeMillis() - updated > 15_000L
+                && !IncomingCallMonitor.isAudioInCall(context)) {
+                return null;
+            }
+        } else if (System.currentTimeMillis() - updated > KEEP_MS) {
+            return null;
+        }
         var started = voip.getLong(K_STARTED, 0L);
         if (TriggerContract.VS_RINGING.equals(state) && started > 0
             && System.currentTimeMillis() - started > RING_TIMEOUT_MS) {

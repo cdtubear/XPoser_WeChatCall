@@ -12,13 +12,11 @@ import com.zgcwkj.comm.TriggerContract;
 
 import org.json.JSONObject;
 
-import java.nio.charset.StandardCharsets;
-
 /**
- * 外部触发 Provider
+ * 微信进程与模块进程之间的内部通道
  *
- * 与 HTTP 服务共用 TriggerApi，主要给 Tasker / adb / 其它 App 使用。
- * report_result 只接受微信进程调用；其它方法必须携带 Token。
+ * 只允许微信进程调用（按调用 UID 校验），不再暴露旧的 HTTP 外部触发方法。
+ * App 进程自身直接调用 TriggerApi，不经过 ContentProvider。
  */
 public class TriggerProvider extends ContentProvider {
 
@@ -37,6 +35,7 @@ public class TriggerProvider extends ContentProvider {
             return bundle(error(TriggerContract.E_INTERNAL, "no context"));
         }
         try {
+            // 只保留微信进程需要的内部方法
             if (TriggerContract.METHOD_REPORT.equals(method)) {
                 if (!isFromWeChat()) {
                     LogHelp.w(TAG, "reject report from uid=" + Binder.getCallingUid());
@@ -49,12 +48,49 @@ public class TriggerProvider extends ContentProvider {
                 return bundle(TriggerApi.report(context, request));
             }
 
-            // 微信进程专用的来电通道，不要求外部触发开关与 Token
+            // 微信进程读取模块开关，避免它读到自己的 SharedPreferences
+            if (TriggerContract.METHOD_VOIP_CONFIG.equals(method)) {
+                if (!isFromWeChat()) {
+                    LogHelp.w(TAG, "reject config from uid=" + Binder.getCallingUid());
+                    return bundle(error(TriggerContract.E_UNAUTHORIZED, "only WeChat can read config"));
+                }
+                var config = new Bundle();
+                config.putBoolean("announce", TriggerContract.voipAnnounce(context));
+                config.putBoolean("sound", TriggerContract.voipSound(context));
+                config.putBoolean("speaker", TriggerContract.voipSpeaker(context));
+                return config;
+            }
+
+            // 微信进程通知模块：按键已成功点击视频/语音通话
+            if (TriggerContract.METHOD_VOIP_ANNOUNCE_OUTGOING.equals(method)) {
+                if (!isFromWeChat()) {
+                    LogHelp.w(TAG, "reject outgoing announce from uid=" + Binder.getCallingUid());
+                    return bundle(error(TriggerContract.E_UNAUTHORIZED, "only WeChat can announce"));
+                }
+                var payload = parse(arg);
+                if (payload == null) {
+                    return bundle(error(TriggerContract.E_BAD_REQUEST, "invalid json"));
+                }
+                return bundle(TriggerApi.announceOutgoing(context, payload));
+            }
+
+            // 微信进程通知模块：来电通知已消失，立即停止播报
+            if (TriggerContract.METHOD_VOIP_STOP_ANNOUNCE.equals(method)) {
+                if (!isFromWeChat()) {
+                    LogHelp.w(TAG, "reject stop announce from uid=" + Binder.getCallingUid());
+                    return bundle(error(TriggerContract.E_UNAUTHORIZED, "only WeChat can stop"));
+                }
+                return bundle(TriggerApi.stopVoipAnnouncement(context));
+            }
+
+            // 微信进程专用的来电通道，不要求遥控总开关与 Token
             if (TriggerContract.METHOD_VOIP_INCOMING.equals(method)
                 || TriggerContract.METHOD_VOIP_STATE.equals(method)
                 || TriggerContract.METHOD_VOIP_POLL.equals(method)
                 || TriggerContract.METHOD_VOIP_ACK.equals(method)
-                || TriggerContract.METHOD_VOIP_SURFACE.equals(method)) {
+                || TriggerContract.METHOD_VOIP_SURFACE.equals(method)
+                || TriggerContract.METHOD_VOIP_OUTGOING_POLL.equals(method)
+                || TriggerContract.METHOD_VOIP_OUTGOING_STATE.equals(method)) {
                 if (!isFromWeChat()) {
                     LogHelp.w(TAG, "reject voip call from uid=" + Binder.getCallingUid());
                     return bundle(error(TriggerContract.E_UNAUTHORIZED, "only WeChat can call"));
@@ -78,6 +114,25 @@ public class TriggerProvider extends ContentProvider {
                         ? error(TriggerContract.E_BAD_REQUEST, "invalid json")
                         : TriggerApi.reportVoipSurface(context, surface));
                 }
+                if (TriggerContract.METHOD_VOIP_OUTGOING_POLL.equals(method)) {
+                    long since = 0L;
+                    try {
+                        since = arg == null ? 0L : Long.parseLong(arg.trim());
+                    } catch (NumberFormatException ignored) {
+                        since = 0L;
+                    }
+                    var cancel = new Bundle();
+                    var result = TriggerApi.pollOutgoingCancel(context, since);
+                    cancel.putBoolean("cancel", result.optBoolean("cancel", false));
+                    cancel.putLong("at", result.optLong("at", 0L));
+                    return cancel;
+                }
+                if (TriggerContract.METHOD_VOIP_OUTGOING_STATE.equals(method)) {
+                    var outgoing = parse(arg);
+                    return bundle(outgoing == null
+                        ? error(TriggerContract.E_BAD_REQUEST, "invalid json")
+                        : TriggerApi.reportOutgoingState(context, outgoing));
+                }
                 var payload = parse(arg);
                 if (payload == null) {
                     return bundle(error(TriggerContract.E_BAD_REQUEST, "invalid json"));
@@ -88,70 +143,11 @@ public class TriggerProvider extends ContentProvider {
                 return bundle(TriggerApi.reportVoipState(context, payload));
             }
 
-            if (!isAuthorized(extras)) {
-                LogHelp.w(TAG, "reject call from uid=" + Binder.getCallingUid());
-                return bundle(error(TriggerContract.E_UNAUTHORIZED, "invalid token"));
-            }
-            if (!TriggerContract.isEnabled(context)) {
-                return bundle(error(TriggerContract.E_DISABLED, "external trigger is disabled"));
-            }
-
-            switch (method) {
-                case TriggerContract.METHOD_RESOLVE:
-                    return bundle(TriggerApi.resolve(context, parse(arg)));
-                case TriggerContract.METHOD_FRIENDS:
-                    return bundle(TriggerApi.listFriends(context, parse(arg)));
-                case TriggerContract.METHOD_START:
-                    return bundle(TriggerApi.startCall(context, parse(arg)));
-                case TriggerContract.METHOD_QUERY:
-                    return bundle(TriggerApi.query(context, arg));
-                case TriggerContract.METHOD_HEALTH:
-                    return bundle(TriggerApi.health(context));
-                case TriggerContract.METHOD_STATE:
-                    return bundle(TriggerApi.state(context));
-                case TriggerContract.METHOD_INCOMING:
-                    return bundle(TriggerApi.incoming(context));
-                case TriggerContract.METHOD_ANSWER:
-                    return bundle(TriggerApi.answerIncoming(context, parse(arg), false));
-                case TriggerContract.METHOD_END:
-                    return bundle(TriggerApi.endCall(context, parse(arg), false));
-                default:
-                    return bundle(error(TriggerContract.E_NOT_FOUND, "unknown method"));
-            }
+            return bundle(error(TriggerContract.E_NOT_FOUND, "unknown method"));
         } catch (Throwable e) {
             LogHelp.e(TAG, "provider call failed: " + e.getMessage(), e);
             return bundle(error(TriggerContract.E_INTERNAL, e.toString()));
         }
-    }
-
-    private boolean isAuthorized(Bundle extras) {
-        var provided = extras == null ? null : extras.getString(TriggerContract.EXTRA_AUTH);
-        var expected = TriggerContract.token(getContext());
-        if (!safeEquals(expected, provided)) {
-            return false;
-        }
-        // 可选包名白名单，配置为空时只校验 Token
-        var allowed = TriggerContract.allowedPackages(getContext());
-        if (allowed.isEmpty()) {
-            return true;
-        }
-        try {
-            var packages = getContext().getPackageManager()
-                .getPackagesForUid(Binder.getCallingUid());
-            if (packages == null) {
-                return false;
-            }
-            for (var pkg : packages) {
-                for (var item : allowed.split(",")) {
-                    if (pkg.equals(item.trim())) {
-                        return true;
-                    }
-                }
-            }
-        } catch (Throwable e) {
-            LogHelp.e(TAG, "check caller package failed: " + e.getMessage(), e);
-        }
-        return false;
     }
 
     private boolean isFromWeChat() {
@@ -184,7 +180,7 @@ public class TriggerProvider extends ContentProvider {
 
     private static Bundle bundle(JSONObject json) {
         var bundle = new Bundle();
-        bundle.putString(TriggerContract.RESULT_KEY, json == null ? "{}" : json.toString());
+        bundle.putString("result", json == null ? "{}" : json.toString());
         return bundle;
     }
 
@@ -198,22 +194,6 @@ public class TriggerProvider extends ContentProvider {
             // 忽略
         }
         return json;
-    }
-
-    private static boolean safeEquals(String expected, String provided) {
-        if (expected == null || provided == null) {
-            return false;
-        }
-        var a = expected.getBytes(StandardCharsets.UTF_8);
-        var b = provided.getBytes(StandardCharsets.UTF_8);
-        if (a.length != b.length) {
-            return false;
-        }
-        var result = 0;
-        for (var i = 0; i < a.length; i++) {
-            result |= a[i] ^ b[i];
-        }
-        return result == 0;
     }
 
     @Override

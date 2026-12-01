@@ -34,6 +34,7 @@ public final class RootShell {
     private static volatile int sRootState;
     private static volatile long sRootCheckedAt;
     private static volatile boolean sAsyncChecking;
+    private static volatile boolean sKeepAliveBusy;
 
     private RootShell() {
     }
@@ -62,7 +63,7 @@ public final class RootShell {
     }
 
     /**
-     * 只读缓存状态，给 /v1/state 和 UI 用，绝不在这里执行 su。
+     * 只读缓存状态，给健康检查和 UI 用，绝不在这里执行 su。
      */
     public static boolean cachedRootGranted() {
         return sRootState == 1;
@@ -172,6 +173,35 @@ public final class RootShell {
     }
 
     /**
+     * root 兜底：通话页在前台时点屏幕底部的红色挂断键。
+     * 仅用于 D 取消未接通去电，调用前应先 wakeAndUnlock。
+     */
+    public static boolean tapVideoHangup(Context context) {
+        if (!hasRoot(context)) {
+            return false;
+        }
+        try {
+            var top = execRoot(
+                "dumpsys activity activities | grep -m1 topResumedActivity").output;
+            if (!top.contains("VideoActivity")) {
+                return false;
+            }
+            var size = screenSize();
+            if (size[0] <= 0 || size[1] <= 0) {
+                return false;
+            }
+            var x = size[0] / 2;
+            var y = (int) (size[1] * 0.938f);
+            var tap = execRoot("input tap " + x + " " + y);
+            LogHelp.i(TAG, "tap video hangup x=" + x + " y=" + y + " ok=" + tap.ok);
+            return tap.ok;
+        } catch (Throwable e) {
+            LogHelp.w(TAG, "tap video hangup failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * 拉起微信主界面并透传通话参数
      */
     public static Result launchWeChat(String wxid, String callType, String requestId) {
@@ -233,6 +263,39 @@ public final class RootShell {
             return new Result(false, "empty command");
         }
         return execRoot(command);
+    }
+
+    /**
+     * 把微信放进系统白名单/活跃 bucket。
+     *
+     * 屏幕熄灭后 MIUI 会把微信进程清掉，来电永远不会产生通知，键盘接听自然无效。
+     * 这组命令不改变微信设置，只降低被系统冻结/清理的概率；需要 root。
+     */
+    public static void protectWeChat(Context context) {
+        if (context == null || sKeepAliveBusy) {
+            return;
+        }
+        final var app = context.getApplicationContext();
+        if (app == null) {
+            return;
+        }
+        sKeepAliveBusy = true;
+        new Thread(() -> {
+            try {
+                if (!cachedRootGranted() && !hasRoot(app)) {
+                    return;
+                }
+                execRoot("cmd deviceidle whitelist +" + WECHAT_PACKAGE);
+                execRoot("am set-standby-bucket " + WECHAT_PACKAGE + " active");
+                execRoot("cmd appops set " + WECHAT_PACKAGE
+                    + " RUN_ANY_IN_BACKGROUND allow");
+                LogHelp.i(TAG, "wechat keepalive applied");
+            } catch (Throwable e) {
+                LogHelp.w(TAG, "wechat keepalive failed: " + e.getMessage());
+            } finally {
+                sKeepAliveBusy = false;
+            }
+        }, "xp-wechat-keepalive").start();
     }
 
     private static Result execRoot(String command) {

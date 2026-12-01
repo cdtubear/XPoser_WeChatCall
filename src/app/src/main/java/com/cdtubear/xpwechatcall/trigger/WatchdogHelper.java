@@ -12,7 +12,7 @@ import java.nio.charset.StandardCharsets;
  * root 看门狗
  *
  * 在 /data/adb/service.d 写入一个开机自启的 root 脚本，每 30 秒检查
- * HTTP 端口是否还在监听；不在就执行 am start-foreground-service 把服务拉起来。
+ * App 私有目录下的心跳文件；心跳超过 90 秒未更新就广播并拉起前台服务。
  *
  * 看门狗运行在 App 进程之外，因此 App 被划掉、被系统回收甚至被强行停止时，
  * 只要 root 管理器的 service.d 还在，就能把服务重新拉起来。
@@ -154,10 +154,8 @@ public final class WatchdogHelper {
             + "    continue\n"
             + "  fi\n"
             + "  ENABLED=0\n"
-            + "  BT=0\n"
             + "  grep -q 'name=\"enabled\" value=\"true\"' \"$PREFS\" 2>/dev/null && ENABLED=1\n"
-            + "  grep -q 'name=\"bt_enabled\" value=\"true\"' \"$PREFS\" 2>/dev/null && BT=1\n"
-            + "  if [ \"$ENABLED\" = \"1\" ] || [ \"$BT\" = \"1\" ]; then\n"
+            + "  if [ \"$ENABLED\" = \"1\" ]; then\n"
             + "    NOW=$(date +%s)\n"
             + "    MTIME=$(stat -c %Y \"$HEARTBEAT\" 2>/dev/null)\n"
             + "    [ -n \"$MTIME\" ] || MTIME=0\n"
@@ -165,18 +163,9 @@ public final class WatchdogHelper {
             + "    if [ \"$MTIME\" -gt 0 ] && [ $((NOW - MTIME)) -le 90 ]; then\n"
             + "      ALIVE=1\n"
             + "    fi\n"
-            + "    # 旧版本没有心跳文件时，HTTP 端口仍在监听也视为存活\n"
-            + "    if [ \"$ALIVE\" = \"0\" ] && [ \"$ENABLED\" = \"1\" ]; then\n"
-            + "      PORT=$(sed -n 's/.*name=\"port\" value=\"\\([0-9][0-9]*\\)\".*/\\1/p' \"$PREFS\" 2>/dev/null | head -n 1)\n"
-            + "      [ -n \"$PORT\" ] || PORT=8790\n"
-            + "      HEX=$(printf '%04X' \"$PORT\" 2>/dev/null)\n"
-            + "      if [ -n \"$HEX\" ] && grep -qi \":$HEX \" /proc/net/tcp /proc/net/tcp6 2>/dev/null; then\n"
-            + "        ALIVE=1\n"
-            + "      fi\n"
-            + "    fi\n"
             + "    if [ \"$ALIVE\" = \"0\" ]; then\n"
             + "      # 先广播唤醒 App（BootReceiver 是 exported，且不会暴露 TriggerService），\n"
-            + "      # 再用 root 直接拉起作为兜底。两种方式重复触发也不会重复监听端口。\n"
+            + "      # 再用 root 直接拉起作为兜底。两种方式重复触发也不会重复启动服务。\n"
             + "      am broadcast -n \"$RECEIVER\" -a \"$WAKE_ACTION\" -f 0x00000020 >/dev/null 2>&1\n"
             + "      am start-foreground-service -n \"$SVC\" -a \"$ACTION\" >/dev/null 2>&1\n"
             + "      echo \"$(date '+%Y-%m-%d %H:%M:%S') restart service\" >> \"$LOG\"\n"
